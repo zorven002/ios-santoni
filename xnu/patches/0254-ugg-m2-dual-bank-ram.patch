@@ -183,7 +183,7 @@ index caa2c8a..499ea3b 100644
  /* Pre-allocated MDP5 scanout pool: 6 contiguous 720x1280 @ 3072-stride buffers (22.5 MiB)
   * allocated once at boot so runtime allocations never trigger vm_page_find_contiguous(). */
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 6edfeef..e1d8011 100644
+index 6edfeef..91fb1fa 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -168,6 +168,7 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
@@ -194,34 +194,48 @@ index 6edfeef..e1d8011 100644
  
  SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
  #ifdef XNU_ENABLE_PROCESSOR_EXIT
-@@ -657,6 +658,30 @@ arm_init(
- 	gDramBase = *dram_base;
- 	gDramSize = *dram_size;
+@@ -525,6 +526,33 @@ arm_init(
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
  
-+	unsigned long const *low_base_prop = NULL;
-+	unsigned long const *low_size_prop = NULL;
-+	unsigned int low_dt_size = 0;
-+	int lowdram_on = 1;
-+	PE_parse_boot_argn("lowdram", &lowdram_on, sizeof(lowdram_on));
-+	if (lowdram_on != 0 &&
-+	    SecureDTGetProperty(chosen, "dram-low-base", (void const **)&low_base_prop, &low_dt_size) == kSuccess &&
-+	    low_dt_size >= sizeof(uint64_t) &&
-+	    SecureDTGetProperty(chosen, "dram-low-size", (void const **)&low_size_prop, &low_dt_size) == kSuccess &&
-+	    low_dt_size >= sizeof(uint64_t)) {
-+		uint64_t lb = *low_base_prop;
-+		uint64_t ls = *low_size_prop;
-+		const uint64_t twig = (2ULL << 20);
-+		if (ls > 0 && lb <= UINT64_MAX - ls) {
-+			uint64_t a = (lb + twig - 1ULL) & ~(twig - 1ULL);
-+			uint64_t b = (lb + ls) & ~(twig - 1ULL);
-+			if (b > a && b <= gDramBase && a >= 0x10000000ULL) {
-+				sweet_low_base = (pmap_paddr_t)a;
-+				sweet_low_end = (pmap_paddr_t)b;
-+				gDramSize += (uint64_t)(sweet_low_end - sweet_low_base);
++	{
++		DTEntry low_chosen = NULL;
++		unsigned long const *low_base_prop = NULL;
++		unsigned long const *low_size_prop = NULL;
++		unsigned int low_dt_size = 0;
++		int lowdram_on = 1;
++		PE_parse_boot_argn("lowdram", &lowdram_on, sizeof(lowdram_on));
++		if (lowdram_on != 0 &&
++		    SecureDTLookupEntry(NULL, "/chosen", &low_chosen) == kSuccess &&
++		    SecureDTGetProperty(low_chosen, "dram-low-base", (void const **)&low_base_prop, &low_dt_size) == kSuccess &&
++		    low_dt_size >= sizeof(uint64_t) &&
++		    SecureDTGetProperty(low_chosen, "dram-low-size", (void const **)&low_size_prop, &low_dt_size) == kSuccess &&
++		    low_dt_size >= sizeof(uint64_t)) {
++			uint64_t lb = *low_base_prop;
++			uint64_t ls = *low_size_prop;
++			const uint64_t twig = (2ULL << 20);
++			if (ls > 0 && lb <= UINT64_MAX - ls) {
++				uint64_t a = (lb + twig - 1ULL) & ~(twig - 1ULL);
++				uint64_t b = (lb + ls) & ~(twig - 1ULL);
++				if (b > a && b <= args->physBase && a >= 0x10000000ULL) {
++					sweet_low_base = (pmap_paddr_t)a;
++					sweet_low_end = (pmap_paddr_t)b;
++				}
 +			}
 +		}
 +	}
 +
+ 	sweet_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
+ 	sweet_early_mark(15, "arm_vm_init returned");
+@@ -656,6 +684,9 @@ arm_init(
+ 
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
++	if (sweet_low_end > sweet_low_base) {
++		gDramSize += (uint64_t)(sweet_low_end - sweet_low_base);
++	}
+ 
  	/*
  	 * Initialize the stack protector for all future calls
  	 * to C code. Since kernel_bootstrap() eventually

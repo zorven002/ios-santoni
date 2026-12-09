@@ -134,6 +134,7 @@ class TestUggMilestones(unittest.TestCase):
 
         p254 = (ROOT / "xnu/patches/0254-ugg-m2-dual-bank-ram.patch").read_text()
         self.assertIn("dram-low-base", p254)
+        self.assertLess(p254.index("dram-low-base"), p254.index("entering arm_vm_init"))
         self.assertIn("arm_vm_physmap_add_bank", p254)
         self.assertIn("PTOV_TABLE_SIZE 12", p254)
         self.assertIn("pmap_free_pages_span()", p254)
