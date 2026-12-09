@@ -564,12 +564,13 @@ index 6394730..7849293 100644
  
  #if defined(__x86_64__)
  		/* The x86 clump freeing code requires increasing ppn's to work correctly */
-@@ -1565,16 +1584,18 @@ pmap_startup(
+@@ -1565,16 +1584,19 @@ pmap_startup(
  			assert(phys_page > vm_pages[i - 1].vmp_phys_page);
  		}
  #endif
 -		++vm_pages_count;
 -		vm_page_init(&vm_pages[i], phys_page, FALSE);
++		vm_pages_count = idx + 1;
 +		actual_pages_count++;
 +		vm_page_init(&vm_pages[idx], phys_page, FALSE);
  		if (fill) {
