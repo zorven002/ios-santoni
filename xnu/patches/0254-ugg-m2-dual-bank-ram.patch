@@ -240,7 +240,7 @@ index 6edfeef..91fb1fa 100644
  	 * Initialize the stack protector for all future calls
  	 * to C code. Since kernel_bootstrap() eventually
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 724ba17..fea1d74 100644
+index 724ba17..6c32a4e 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -397,6 +397,7 @@ unsigned int    free_two_page_size_tt_max MARK_AS_PMAP_DATA;
@@ -295,6 +295,15 @@ index 724ba17..fea1d74 100644
  
  	if (first_avail != avail_end) {
  		*pnum = (ppnum_t)atop(first_avail);
+@@ -2685,7 +2698,7 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object);
++	_vm_object_allocate((sweet_low_end > sweet_low_base) ? (vm_object_size_t)(vm_last_phys - vm_first_phys) : mem_size, pmap_object);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
 @@ -7446,6 +7459,10 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
  	if (ptoa(last) < vm_first_phys) {
  		return FALSE;
@@ -307,7 +316,7 @@ index 724ba17..fea1d74 100644
  	return TRUE;
  }
 diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
-index d8592c4..903fc49 100644
+index d8592c4..c3ffd3f 100644
 --- a/osfmk/arm/pmap/pmap_data.c
 +++ b/osfmk/arm/pmap/pmap_data.c
 @@ -630,8 +630,10 @@ pmap_data_bootstrap(void)
@@ -323,6 +332,24 @@ index d8592c4..903fc49 100644
  
  	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
  	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1222,7 +1224,7 @@ pmap_enqueue_pages(vm_page_t mem)
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - vm_first_phys);
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1545,7 +1547,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, (pa - vm_first_phys));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
 diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
 index 2883f63..f600c5b 100644
 --- a/osfmk/arm/pmap/pmap_data.h
