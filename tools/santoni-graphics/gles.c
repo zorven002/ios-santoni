@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include "pipe/p_screen.h"
+#include "pipe/p_format.h"
 #include "frontend/api.h"
 #include "state_tracker/st_context.h"
 #include "freedreno/drm/freedreno_drm_public.h"
@@ -77,6 +78,31 @@ bool sgfx_gles_wait_idle(const struct sgfx_gles_context *c)
 {return c && sgfx_drm_wait_idle(c->fd);}
 bool sgfx_gles_current(struct sgfx_gles_context *c)
 {return st_api_make_current(c?c->st:NULL,NULL,NULL);}
+extern bool santoni_st_bind_shared_texture_2d(struct st_context *,unsigned,uint32_t,uint32_t,uint32_t,uint32_t,enum pipe_format);
+bool sgfx_gles_bind_iosurface_target(struct sgfx_gles_context *c,unsigned tex_id,
+    uint32_t surface_id,uint32_t width,uint32_t height,uint32_t stride)
+{
+    if(!c || !c->st || !tex_id || !surface_id || !width || !height || !stride ||
+        st_api_get_current()!=c->st)return false;
+    uint32_t gem_name=0;
+    if(!sgfx_drm_import_iosurface(c->fd,surface_id,SGFX_WRITE,&gem_name) || !gem_name)return false;
+    sgfx_drm_bo_mark_dirty(c->fd,gem_name);
+    glBindTexture(GL_TEXTURE_2D,tex_id);
+    if(!santoni_st_bind_shared_texture_2d(c->st,tex_id,gem_name,width,height,stride,PIPE_FORMAT_B8G8R8A8_UNORM))
+        return false;
+    return glGetError()==GL_NO_ERROR;
+}
+bool sgfx_gles_flush_async(struct sgfx_gles_context *c,uint32_t surface_id,uint32_t *out_seq)
+{
+    if(!c || !c->st || !surface_id || st_api_get_current()!=c->st)return false;
+    glFlush();
+    if(glGetError()!=GL_NO_ERROR)return false;
+    uint32_t submitted=0,completed=0;
+    if(!sgfx_drm_status(c->fd,&submitted,&completed))return false;
+    if(!sgfx_drm_set_surface_fence(c->fd,surface_id,submitted))return false;
+    if(out_seq)*out_seq=submitted;
+    return true;
+}
 static void release_locked(struct sgfx_gles_context *c)
 {
     if(--c->references)return;

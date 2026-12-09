@@ -63,6 +63,20 @@ bool sgfx_init(struct sgfx_client *c,const struct sgfx_transport *transport)
         !c->info[6] || c->info[6]>c->info[5]-2*4096 || !c->info[7] || c->info[7]>c->info[6])return failed(c);
     c->initialized=true;return true;
 }
+static bool valid_bo_reply(const struct sgfx_client *c,uint32_t expected_bytes,
+    uint64_t page,uint64_t rounded,const uint64_t output[4])
+{
+    if(!output[0] || output[0]>UINT32_MAX || output[3]!=output[0] ||
+        !output[2] || (expected_bytes && output[2]!=expected_bytes) ||
+        output[2]>c->info[6] || output[1]<c->info[4]+page ||
+        output[1]>c->info[4]+c->info[5]-rounded-page || (output[1]&(page-1)))
+        return false;
+    for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)if(c->bo[i].handle) {
+        uint64_t old=c->bo[i].gpu_va,span=((uint64_t)c->bo[i].bytes+page-1)&~(page-1);
+        if(output[1]<old+span+page && old<output[1]+rounded+page)return false;
+    }
+    return true;
+}
 struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
 {
     if(!live(c) || !bytes || bytes>c->info[6] || (flags!=SGFX_READ && flags!=SGFX_WRITE) ||
@@ -72,13 +86,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
     uint64_t input[2]={bytes,flags},output[4]={};
     if(!c->transport.call(c->transport.context,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
     uint64_t page=c->info[1],rounded=((uint64_t)bytes+page-1)&~(page-1);
-    if(!output[0] || output[0]>UINT32_MAX || lookup(c,(uint32_t)output[0]) || output[3]!=output[0] ||
-        output[2]!=bytes || output[1]<c->info[4]+page || output[1]>c->info[4]+c->info[5]-rounded-page ||
-        (output[1]&(page-1))) {failed(c);return NULL;}
-    for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)if(c->bo[i].handle) {
-        uint64_t old=c->bo[i].gpu_va,span=((uint64_t)c->bo[i].bytes+page-1)&~(page-1);
-        if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
-    }
+    if(lookup(c,(uint32_t)output[0]) || !valid_bo_reply(c,bytes,page,rounded,output)) {failed(c);return NULL;}
     /* Preserve the kernel lease before a failed/malformed mapping response. */
     struct sgfx_bo *bo=&c->bo[slot];
     *bo=(struct sgfx_bo){.handle=(uint32_t)output[0],.gpu_va=(uint32_t)output[1],.bytes=bytes,.flags=flags,.cpu=NULL,.cpu_dirty=true};
@@ -89,6 +97,42 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
         failed(c);return NULL;
     }
     return bo;
+}
+struct sgfx_bo *sgfx_import_iosurface(struct sgfx_client *c,uint32_t surface_id,uint32_t flags)
+{
+    if(!live(c) || !surface_id || (flags!=SGFX_READ && flags!=SGFX_WRITE))return NULL;
+    for(unsigned i=0;i<SGFX_CLIENT_BOS;i++) {
+        struct sgfx_bo *b=&c->bo[i];
+        if(b->handle && b->imported && b->ext_id==surface_id)
+            return b->flags==flags?b:NULL;
+    }
+    if(c->submitted!=c->completed && !sgfx_wait(c,c->submitted))return NULL;
+    unsigned slot=0;while(slot<SGFX_CLIENT_BOS && c->bo[slot].handle)slot++;
+    if(slot==SGFX_CLIENT_BOS)return NULL;
+    uint64_t input[2]={surface_id,flags},output[4]={};
+    if(!c->transport.call(c->transport.context,SG_GFX_IMPORT_SURFACE,input,2,output,4,NULL,0))return NULL;
+    uint64_t page=c->info[1];
+    if(!output[0] || output[0]>UINT32_MAX || output[2]>UINT32_MAX || !output[2] || output[2]>c->info[6]) {
+        failed(c);return NULL;
+    }
+    struct sgfx_bo *existing=lookup(c,(uint32_t)output[0]);
+    if(existing) {
+        if(existing->imported && existing->ext_id==surface_id && existing->flags==flags)return existing;
+        failed(c);return NULL;
+    }
+    uint64_t rounded=((uint64_t)output[2]+page-1)&~(page-1);
+    if(!valid_bo_reply(c,0,page,rounded,output)) {failed(c);return NULL;}
+    struct sgfx_bo *bo=&c->bo[slot];
+    *bo=(struct sgfx_bo){.handle=(uint32_t)output[0],.gpu_va=(uint32_t)output[1],
+        .bytes=(uint32_t)output[2],.flags=flags,.cpu=NULL,.cpu_dirty=false,.imported=true,.ext_id=surface_id};
+    ht_insert(c,bo->handle,slot);
+    return bo;
+}
+bool sgfx_set_surface_fence(struct sgfx_client *c,uint32_t surface_id,uint32_t seq)
+{
+    if(!live(c) || !surface_id)return false;
+    uint64_t input[2]={surface_id,seq};
+    return c->transport.call(c->transport.context,SG_GFX_SURFACE_FENCE,input,2,NULL,0,NULL,0);
 }
 bool sgfx_wait(struct sgfx_client *c,uint32_t sequence)
 {

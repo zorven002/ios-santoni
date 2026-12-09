@@ -64,9 +64,12 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, native=False, iphone8=False):
+def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_base=0, low_mb=0):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
-    phys_base, mem_size = PHYS_BASE, MEM_SIZE
+    phys_base = PHYS_BASE
+    mem_size = (mem_mb * 1024 * 1024) if mem_mb is not None else MEM_SIZE
+    low_size = (low_mb * 1024 * 1024) if low_mb else 0
+    low_phys = low_base if low_size else 0
     gicd, gicc, timebase = (QEMU_GICD, QEMU_GICC, QEMU_TIMEBASE) if qemu else (GICD, GICC, TIMEBASE)
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
@@ -76,6 +79,9 @@ def build(seed=None, qemu=False, native=False, iphone8=False):
         ph(),
         ('dram-base', u64(phys_base)),
         ('dram-size', u64(mem_size)),
+        ('dram-low-base', u64(low_phys)),
+        ('dram-low-size', u64(low_size)),
+        ('ugg-fdt-map', b'\0' * 256),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
         ('firmware-version', cstr('santoni-shim')),
@@ -255,9 +261,22 @@ def build(seed=None, qemu=False, native=False, iphone8=False):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print("Usage: mkadt.py OUT.adt [--dump] [--qemu] [--native]", file=sys.stderr)
+        print("Usage: mkadt.py OUT.adt [--dump] [--qemu] [--native] [--750p] [--mem-mb N] [--lowdram HEX:MB]", file=sys.stderr)
         sys.exit(1)
-    root = build(qemu='--qemu' in sys.argv, native='--native' in sys.argv, iphone8='--750p' in sys.argv)
+    mem_mb = None
+    low_base, low_mb = 0, 0
+    argv = sys.argv[2:]
+    i = 0
+    while i < len(argv):
+        if argv[i] == '--mem-mb' and i + 1 < len(argv):
+            mem_mb = int(argv[i + 1]); i += 2
+        elif argv[i] == '--lowdram' and i + 1 < len(argv):
+            b_s, m_s = argv[i + 1].split(':', 1)
+            low_base = int(b_s, 0); low_mb = int(m_s); i += 2
+        else:
+            i += 1
+    root = build(qemu='--qemu' in argv, native='--native' in argv, iphone8='--750p' in argv,
+                 mem_mb=mem_mb, low_base=low_base, low_mb=low_mb)
     blob = adt.serialize(root)
     out_path = sys.argv[1]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)

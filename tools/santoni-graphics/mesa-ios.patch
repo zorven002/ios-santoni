@@ -406,6 +406,18 @@ index 4a1dc73..622e1d8 100644
  
     util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
                    ptrans->box.x + ptrans->box.width);
+@@ -1550,7 +1558,11 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
+    if (is_a6xx(screen) || is_a5xx(screen))
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 6);
+    else
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 5);
++#ifdef SANTONI_GFX_MESA
++   if (is_a5xx(screen) && FD_DBG(NOTILE))
++      rsc->layout.pitchalign = 6;
++#endif
+ 
+    if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+        fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
 diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
 index e41699a..24e3ddf 100644
 --- a/src/gallium/drivers/freedreno/freedreno_screen.c
@@ -543,3 +555,81 @@ index 88b3029..46af5fb 100644
  #define unreachable(str)    \
  do {                        \
     assert(!"" str);         \
+diff --git a/src/mesa/state_tracker/st_cb_eglimage.c b/src/mesa/state_tracker/st_cb_eglimage.c
+index 0000000..1111111 100644
+--- a/src/mesa/state_tracker/st_cb_eglimage.c
++++ b/src/mesa/state_tracker/st_cb_eglimage.c
+@@ -39,4 +39,7 @@
+ #include "st_manager.h"
+ #include "st_sampler_view.h"
+ #include "util/u_surface.h"
++#ifdef SANTONI_GFX_MESA
++#include "frontend/winsys_handle.h"
++#endif
+ 
+@@ -578,5 +581,65 @@ st_validate_egl_image(struct gl_context *ctx, GLeglImageOES image_handle)
+    struct st_context *st = st_context(ctx);
+    struct pipe_frontend_screen *fscreen = st->frontend_screen;
+ 
+    return fscreen->validate_egl_image(fscreen, (void *)image_handle);
+ }
++
++#ifdef SANTONI_GFX_MESA
++bool
++santoni_st_bind_shared_texture_2d(struct st_context *st, unsigned tex_id,
++                                  uint32_t gem_name, uint32_t width,
++                                  uint32_t height, uint32_t stride,
++                                  enum pipe_format format);
++
++bool
++santoni_st_bind_shared_texture_2d(struct st_context *st, unsigned tex_id,
++                                  uint32_t gem_name, uint32_t width,
++                                  uint32_t height, uint32_t stride,
++                                  enum pipe_format format)
++{
++   if (!st || !st->ctx || !st->screen || !tex_id || !gem_name ||
++       !width || !height || !stride)
++      return false;
++
++   struct gl_texture_object *texObj = _mesa_lookup_texture(st->ctx, tex_id);
++   if (!texObj || texObj->Target != GL_TEXTURE_2D)
++      return false;
++
++   struct gl_texture_image *texImage =
++      _mesa_get_tex_image(st->ctx, texObj, GL_TEXTURE_2D, 0);
++   if (!texImage)
++      return false;
++
++   struct pipe_resource templ = {0};
++   templ.target = PIPE_TEXTURE_2D;
++   templ.format = format;
++   templ.width0 = width;
++   templ.height0 = height;
++   templ.depth0 = 1;
++   templ.array_size = 1;
++   templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
++   templ.usage = PIPE_USAGE_DEFAULT;
++
++   struct winsys_handle whandle = {0};
++   whandle.type = WINSYS_HANDLE_TYPE_SHARED;
++   whandle.handle = gem_name;
++   whandle.stride = stride;
++   whandle.offset = 0;
++   whandle.modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++
++   struct pipe_resource *res =
++      st->screen->resource_from_handle(st->screen, &templ, &whandle, 0);
++   if (!res)
++      return false;
++
++   struct st_egl_image stimg = {0};
++   stimg.texture = res;
++   stimg.format = format;
++   stimg.level = 0;
++   stimg.layer = 0;
++
++   st_bind_egl_image(st->ctx, texObj, texImage, &stimg, false, true);
++   pipe_resource_reference(&res, NULL);
++   return true;
++}
++#endif

@@ -4,6 +4,7 @@
   "commit": "742a20f48c59e8649533c84c4d49dd95b403f5da",
   "source_sha256": {
     "src/mesa/main/dlist.c": "f865ca8f17c24a38a3cfe06e026314dd0b7b00403fcda6c867681cce3fccc743",
+    "src/mesa/state_tracker/st_cb_eglimage.c": "f6a2ebb5bbf80524c64db45dafade0dae5077e768521e13b24046d82c9cb5bbf",
     "include/drm-uapi/msm_drm.h": "72c8f32bd744fbd77f0b840a93846bfa32fa91703ea8ff2b7a61540911a5a897",
     "include/drm-uapi/drm.h": "6b80aff056e2ac2e126e5144a3ce2c750292edb4d080d4689ac487dc17e4dae8",
     "src/freedreno/common/freedreno_devices.py": "a62e2df3b81e9bd0ec71078adc43ce4e421c8e8b8fdcc2646dc7eb14e0823b3f",

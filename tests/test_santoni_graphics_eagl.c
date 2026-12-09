@@ -150,6 +150,7 @@ size_t IOSurfaceGetBytesPerElement(IOSurfaceRef s) {(void)s;return 4;}
 size_t IOSurfaceGetPlaneCount(IOSurfaceRef s) {(void)s;return 0;}
 size_t IOSurfaceGetAllocSize(IOSurfaceRef s) {(void)s;return 16;}
 uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef s) {(void)s;return SGFX_UI_BGRA;}
+uint32_t IOSurfaceGetID(IOSurfaceRef s) {(void)s;return 42u;}
 void *IOSurfaceGetBaseAddress(IOSurfaceRef s) {return s->bytes;}
 struct mock_backend {struct sgfx_ui_mesa_group *group;unsigned ordinal;};
 static bool bind_backend(void *opaque,bool enabled) {struct mock_backend *b=opaque;backend_bind_calls++;return !(test==42 && enabled && b->ordinal==2);}
@@ -179,6 +180,10 @@ bool sgfx_ui_mesa_create_in_group(unsigned api,struct sgfx_ui_mesa_group *g,stru
     *out=(struct sgfx_ui_backend){b,bind_backend,destroy_backend,select_backend,restore_backend,
         {b,upload,finish,read_pixels,fence}};return true;
 }
+bool sgfx_ui_backend_bind_iosurface(void *b,uint32_t tex,uint32_t sid,uint32_t w,uint32_t h,uint32_t stride)
+{(void)b;(void)tex;(void)sid;(void)w;(void)h;(void)stride;return true;}
+bool sgfx_ui_backend_flush_iosurface(void *b,uint32_t sid,uint32_t *seq)
+{(void)b;(void)sid;if(seq)*seq=8;return true;}
 bool sgfx_ui_bind(void *context) {return sgfx_ui_context_bind(context);}
 GLenum sgfx_ui_target(void *context,GLenum target) {(void)context;return target;}
 void sgfx_ui_unsupported(void *context,unsigned slot) {sgfx_ui_context_fail(context,SGFX_UI_UNSUPPORTED,slot);}

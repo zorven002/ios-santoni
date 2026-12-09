@@ -6,6 +6,7 @@
 #include <string.h>
 #include <assert.h>
 #include "console.h"
+#include "fdt.h"
 #include "loader.h"
 
 char _end[4096] __attribute__((aligned(4096)));
@@ -36,6 +37,38 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 		return 1;
 	}
 	return 0;
+}
+
+static struct fdt_mem_range mock_banks[8], mock_resv[8];
+static int mock_nb, mock_nr, mock_fdt_ok;
+
+int fdt_memory_ranges(uintptr_t fdt, struct fdt_mem_range *banks, int max_banks,
+    int *n_banks, struct fdt_mem_range *resv, int max_resv, int *n_resv)
+{
+	(void)fdt;
+	if (!mock_fdt_ok) {
+		if (n_banks) *n_banks = 0;
+		if (n_resv) *n_resv = 0;
+		return 0;
+	}
+	int nb = mock_nb < max_banks ? mock_nb : max_banks;
+	int nr = mock_nr < max_resv ? mock_nr : max_resv;
+	for (int i = 0; i < nb; i++) banks[i] = mock_banks[i];
+	for (int i = 0; i < nr; i++) resv[i] = mock_resv[i];
+	if (n_banks) *n_banks = nb;
+	if (n_resv) *n_resv = nr;
+	return 1;
+}
+
+static size_t append_adt_prop(uint8_t *buf, size_t off, const char *name, const void *val, uint32_t sz)
+{
+	memset(buf + off, 0, 36);
+	strncpy((char *)(buf + off), name, 31);
+	memcpy(buf + off + 32, &sz, 4);
+	memcpy(buf + off + 36, val, sz);
+	uint32_t pad = (sz + 3u) & ~3u;
+	if (pad > sz) memset(buf + off + 36 + sz, 0, pad - sz);
+	return off + 36 + pad;
 }
 
 #define BOOT_LINE_LENGTH	608
@@ -142,6 +175,50 @@ int main(void)
 	p->segs[0].vmsize = sizeof(fake_ram) + 0x1000;
 	assert(strcmp(loader_boot(0x1234), "segment outside physical memory") == 0);
 	p->segs[0].vmsize = 0x2000UL;
+
+	/* Test dual-bank ADT filtering + /reserved-memory carving + XPU hole cap */
+	uint8_t adt_buf[1024];
+	memset(adt_buf, 0, sizeof(adt_buf));
+	uint32_t hdr[2] = { 1, 1 }; /* root: 1 prop, 1 child (/chosen) */
+	size_t off = 0;
+	memcpy(adt_buf + off, hdr, 8); off += 8;
+	off = append_adt_prop(adt_buf, off, "name", "device-tree", 12);
+	uint32_t chdr[2] = { 6, 0 }; /* /chosen: 6 props, 0 children */
+	memcpy(adt_buf + off, chdr, 8); off += 8;
+	off = append_adt_prop(adt_buf, off, "name", "chosen", 7);
+	uint64_t ubase = 0x98000000ULL, usize = 0x58000000ULL;
+	uint64_t lbase = 0x10000000ULL, lsize = 0x74a00000ULL;
+	char fmap[128];
+	memset(fmap, 0, sizeof(fmap));
+	off = append_adt_prop(adt_buf, off, "dram-base", &ubase, 8);
+	off = append_adt_prop(adt_buf, off, "dram-size", &usize, 8);
+	size_t lb_val_off = off + 36;
+	off = append_adt_prop(adt_buf, off, "dram-low-base", &lbase, 8);
+	size_t ls_val_off = off + 36;
+	off = append_adt_prop(adt_buf, off, "dram-low-size", &lsize, 8);
+	size_t fm_val_off = off + 36;
+	off = append_adt_prop(adt_buf, off, "ugg-fdt-map", fmap, sizeof(fmap));
+	assert(off <= 0x1000);
+	memcpy(fake_payload + 0x2000, adt_buf, off);
+	p->adt_off = 0x2000;
+	p->adt_size = off;
+
+	mock_fdt_ok = 1;
+	mock_nb = 2;
+	mock_banks[0] = (struct fdt_mem_range){ 0x10000000ULL, 0x74a00000ULL };
+	mock_banks[1] = (struct fdt_mem_range){ 0x98000000ULL, 0x58000000ULL };
+	mock_nr = 1;
+	/* Reserved carveout [0x80000000, 0x84a00000) trims Low Bank from 1866 MiB to 1792 MiB */
+	mock_resv[0] = (struct fdt_mem_range){ 0x80000000ULL, 0x04a00000ULL };
+
+	assert(strcmp(loader_boot(0x1234), "ok") == 0);
+	uint64_t got_lb = 0, got_ls = 0;
+	memcpy(&got_lb, fake_ram + 0x2000 + lb_val_off, 8);
+	memcpy(&got_ls, fake_ram + 0x2000 + ls_val_off, 8);
+	const char *got_fm = (const char *)(fake_ram + 0x2000 + fm_val_off);
+	assert(got_lb == 0x10000000ULL);
+	assert(got_ls == 0x70000000ULL);
+	assert(strncmp(got_fm, "B:10000000+74a00000", 19) == 0);
 
 	printf("loader_test PASSED\n");
 	return 0;

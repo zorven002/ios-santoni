@@ -12,7 +12,10 @@ static uint64_t ui_ctx_now_us(void)
 }
 #endif
 struct imported_texture {uint32_t name,seed,last_used,gl_format,gl_type;size_t resident;void *surface;
-    bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
+    bool inverted,dirty,evicted,target,zero_copy;struct sgfx_ui_context *producer;
+    uint32_t surface_id,zc_width,zc_height,zc_stride;
+    bool (*bind_fn)(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+    bool (*flush_fn)(void *,uint32_t,uint32_t *);};
 struct sgfx_ui_group {
     bool used,live;
     uint32_t references,first_failure,first_slot,frame;
@@ -252,13 +255,47 @@ static bool transfer_ex(struct sgfx_ui_context *c,struct imported_texture *t,boo
 }
 static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force)
 {return transfer_ex(c,t,output,force,3u);}
+static bool flush_target(struct sgfx_ui_context *c,struct imported_texture *t,unsigned src)
+{
+    if(t->zero_copy && t->flush_fn) {
+        if(t->producer && t->producer!=c)return failure(c,SGFX_UI_BIND,0);
+        uint32_t sequence=0;
+        if(!t->flush_fn(c->backend.context,t->surface_id,&sequence))return failure(c,SGFX_UI_TRANSFER,0);
+        t->dirty=0;t->producer=NULL;t->target=true;t->resident=0;
+        t->last_used=c->group->frame;
+        c->report.frames++;c->report.sequence=sequence;
+        if(src==0u)c->prof_src_flush++;
+        else if(src==1u)c->prof_src_bind++;
+        else if(src==2u)c->prof_src_refresh++;
+        else c->prof_src_other++;
+        if(c->report.frames==1 || c->report.frames==10 || (c->report.frames%300u)==0) {
+            fprintf(stderr,"UGG EAGL: zerocopy frame=%u seq=%u %ux%u sid=%u\n",
+                c->report.frames,sequence,t->zc_width,t->zc_height,t->surface_id);
+            (void)fflush(stderr);
+        }
+        return true;
+    }
+    return transfer_ex(c,t,true,false,src);
+}
+static bool refresh_zerocopy(struct sgfx_ui_context *c,struct imported_texture *t)
+{
+    struct sgfx_ui_surface surface={0};uint32_t seed=0;size_t packed=0;
+    if(!c->surface.lock(t->surface,false,&surface,&seed))return false;
+    bool valid=sgfx_ui_surface_valid(&surface,&packed);
+    bool unlocked=c->surface.unlock(t->surface,false,&seed);
+    if(!valid || !unlocked || !t->bind_fn(c->backend.context,t->name,t->surface_id,
+        surface.width,surface.height,surface.stride))return false;
+    t->seed=seed;t->zc_width=surface.width;t->zc_height=surface.height;t->zc_stride=surface.stride;
+    t->evicted=false;t->resident=0;t->last_used=c->group->frame;
+    return true;
+}
 bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted,
     uint32_t gl_format,uint32_t gl_type)
 {
     pthread_mutex_lock(&registry);bool ok=false;
     if(!ready(c) || !name || !surface)goto done;
     struct imported_texture *t=find(c,name);
-    if(t && t->dirty && !transfer(c,t,true,false))goto done;
+    if(t && t->dirty && !flush_target(c,t,3u))goto done;
     if(!t)for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(!c->group->texture[i].name) {t=&c->group->texture[i];break;}
     if(!t) {failure(c,SGFX_UI_CAPACITY,0);goto done;}
     struct imported_texture replacement={.name=name,.gl_format=gl_format,.gl_type=gl_type,.surface=surface,.inverted=inverted};
@@ -266,6 +303,33 @@ bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *su
     if(!transfer(c,&replacement,false,true)) {c->surface.release(surface);goto done;}
     if(t->surface)c->surface.release(t->surface);
     *t=replacement;
+    if(name<1024u)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
+    ok=true;
+done:
+    pthread_mutex_unlock(&registry);return ok;
+}
+bool sgfx_ui_context_attach_zerocopy(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted,
+    uint32_t gl_format,uint32_t gl_type,uint32_t surface_id,
+    bool (*bind_fn)(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t),
+    bool (*flush_fn)(void *,uint32_t,uint32_t *))
+{
+    pthread_mutex_lock(&registry);bool ok=false;
+    if(!ready(c) || !name || !surface || !surface_id || !bind_fn || !flush_fn || inverted)goto done;
+    struct imported_texture *t=find(c,name);
+    if(t && t->dirty && !flush_target(c,t,3u))goto done;
+    if(!t)for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(!c->group->texture[i].name) {t=&c->group->texture[i];break;}
+    if(!t)goto done;
+    struct sgfx_ui_surface meta={0};uint32_t seed=0;size_t packed=0;
+    if(!c->surface.lock(surface,false,&meta,&seed))goto done;
+    bool valid=sgfx_ui_surface_valid(&meta,&packed);
+    bool unlocked=c->surface.unlock(surface,false,&seed);
+    if(!valid || !unlocked || !bind_fn(c->backend.context,name,surface_id,meta.width,meta.height,meta.stride))goto done;
+    c->surface.retain(surface);
+    if(t->surface)c->surface.release(t->surface);
+    *t=(struct imported_texture){.name=name,.seed=seed,.last_used=c->group->frame,
+        .gl_format=gl_format,.gl_type=gl_type,.surface=surface,.inverted=false,
+        .zero_copy=true,.surface_id=surface_id,.zc_width=meta.width,.zc_height=meta.height,
+        .zc_stride=meta.stride,.bind_fn=bind_fn,.flush_fn=flush_fn};
     if(name<1024u)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
     ok=true;
 done:
@@ -291,6 +355,9 @@ bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
             } else if(!t->dirty && !t->evicted && c->surface.get_seed &&
                 c->surface.get_seed(t->surface)==t->seed) {
                 ok=true;
+            } else if(t->zero_copy && t->bind_fn) {
+                ok=(!t->dirty || flush_target(c,t,2u)) && refresh_zerocopy(c,t);
+                if(!ok)ok=(!t->dirty || transfer_ex(c,t,true,false,2u)) && transfer_ex(c,t,false,t->evicted,2u);
             } else {
                 ok=(!t->dirty || transfer_ex(c,t,true,false,2u)) && transfer_ex(c,t,false,t->evicted,2u);
             }
@@ -332,7 +399,7 @@ static bool flush(struct sgfx_ui_context *c,bool from_bind)
 {
     bool dirty=false;
     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].dirty) {
-        dirty=true;if(!transfer_ex(c,&c->group->texture[i],true,false,from_bind?1u:0u))return false;
+        dirty=true;if(!flush_target(c,&c->group->texture[i],from_bind?1u:0u))return false;
     }
     if(!dirty && !c->backend.transfer.finish(c->backend.transfer.context))return failure(c,SGFX_UI_TRANSFER,0);
     c->group->frame++;
@@ -345,7 +412,7 @@ bool sgfx_ui_context_forget(struct sgfx_ui_context *c,uint32_t name)
 {
     pthread_mutex_lock(&registry);bool ok=ready(c);
     if(ok) {struct imported_texture *t=find(c,name);if(t) {
-        ok=!t->dirty || transfer(c,t,true,false);
+        ok=!t->dirty || flush_target(c,t,3u);
         if(ok) {
             if(name<1024u)c->group->tex_slot[name]=0;
             c->surface.release(t->surface);memset(t,0,sizeof(*t));

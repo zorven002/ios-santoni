@@ -85,7 +85,17 @@ extern char _end[];
  * node. If its "reg" property matches boot_phys, mark "state" = "running".
  * Otherwise mark "state" = "stopped". Both strings are 8 bytes ('running\0' / 'stopped\0').
  */
-static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t total_size, uint32_t boot_phys)
+struct adt_chosen_mem {
+	volatile uint64_t *dram_base;
+	volatile uint64_t *dram_size;
+	volatile uint64_t *low_base;
+	volatile uint64_t *low_size;
+	volatile char     *fdt_map;
+	uint32_t           fdt_map_len;
+};
+
+static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t total_size,
+    uint32_t boot_phys, struct adt_chosen_mem *cmem)
 {
 	if (off + 8 > total_size)
 		return total_size;
@@ -100,7 +110,9 @@ static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t tota
 
 	uintptr_t state_val_off = 0;
 	int is_cpu = 0;
+	int is_chosen = 0;
 	uint32_t reg_val = 0xffffffff;
+	struct adt_chosen_mem local_cmem = {0};
 
 	for (uint32_t i = 0; i < nprops; i++) {
 		if (off + 36 > total_size)
@@ -115,7 +127,12 @@ static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t tota
 		if (val_off + padded_ln > total_size)
 			return total_size;
 
-		if (pname[0] == 'd' && pname[1] == 'e' && pname[6] == 't') { /* "device_type" */
+		if (pname[0] == 'n' && pname[1] == 'a' && pname[2] == 'm' && pname[3] == 'e' && pname[4] == '\0') {
+			volatile const char *v = (volatile const char *)(base + val_off);
+			if (ln == 7 && v[0] == 'c' && v[1] == 'h' && v[2] == 'o' && v[3] == 's' &&
+			    v[4] == 'e' && v[5] == 'n' && v[6] == '\0')
+				is_chosen = 1;
+		} else if (pname[0] == 'd' && pname[1] == 'e' && pname[6] == 't') { /* "device_type" */
 			volatile const char *v = (volatile const char *)(base + val_off);
 			if (ln >= 4 && v[0] == 'c' && v[1] == 'p' && v[2] == 'u' && v[3] == '\0')
 				is_cpu = 1;
@@ -125,9 +142,38 @@ static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t tota
 		} else if (pname[0] == 's' && pname[1] == 't' && pname[2] == 'a' && pname[3] == 't' && pname[4] == 'e' && pname[5] == '\0') {
 			if (ln >= 8)
 				state_val_off = val_off;
+		} else if (cmem) {
+			if (ln == 8 && pname[0] == 'd' && pname[1] == 'r' && pname[2] == 'a' && pname[3] == 'm' && pname[4] == '-') {
+				if (pname[5] == 'b' && pname[6] == 'a' && pname[7] == 's' && pname[8] == 'e' && pname[9] == '\0')
+					local_cmem.dram_base = (volatile uint64_t *)(base + val_off);
+				else if (pname[5] == 's' && pname[6] == 'i' && pname[7] == 'z' && pname[8] == 'e' && pname[9] == '\0')
+					local_cmem.dram_size = (volatile uint64_t *)(base + val_off);
+				else if (pname[5] == 'l' && pname[6] == 'o' && pname[7] == 'w' && pname[8] == '-') {
+					if (pname[9] == 'b' && pname[10] == 'a' && pname[11] == 's' && pname[12] == 'e' && pname[13] == '\0')
+						local_cmem.low_base = (volatile uint64_t *)(base + val_off);
+					else if (pname[9] == 's' && pname[10] == 'i' && pname[11] == 'z' && pname[12] == 'e' && pname[13] == '\0')
+						local_cmem.low_size = (volatile uint64_t *)(base + val_off);
+				}
+			} else if (pname[0] == 'u' && pname[1] == 'g' && pname[2] == 'g' && pname[3] == '-' &&
+			    pname[4] == 'f' && pname[5] == 'd' && pname[6] == 't' && pname[7] == '-' &&
+			    pname[8] == 'm' && pname[9] == 'a' && pname[10] == 'p' && pname[11] == '\0' && ln >= 16) {
+				local_cmem.fdt_map = (volatile char *)(base + val_off);
+				local_cmem.fdt_map_len = ln;
+			}
 		}
 
 		off += 36 + padded_ln;
+	}
+
+	if (is_chosen && cmem) {
+		if (local_cmem.dram_base) cmem->dram_base = local_cmem.dram_base;
+		if (local_cmem.dram_size) cmem->dram_size = local_cmem.dram_size;
+		if (local_cmem.low_base)  cmem->low_base  = local_cmem.low_base;
+		if (local_cmem.low_size)  cmem->low_size  = local_cmem.low_size;
+		if (local_cmem.fdt_map) {
+			cmem->fdt_map = local_cmem.fdt_map;
+			cmem->fdt_map_len = local_cmem.fdt_map_len;
+		}
 	}
 
 	if (is_cpu && state_val_off) {
@@ -140,9 +186,143 @@ static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t tota
 	}
 
 	for (uint32_t i = 0; i < nchildren; i++) {
-		off = adt_walk_fix_cpus(base, off, total_size, boot_phys);
+		off = adt_walk_fix_cpus(base, off, total_size, boot_phys, cmem);
 	}
 	return off;
+}
+
+static volatile char *buf_putc(volatile char *p, volatile char *end, char ch)
+{
+	if (p < end) *p++ = ch;
+	return p;
+}
+
+static volatile char *buf_puts(volatile char *p, volatile char *end, const char *s)
+{
+	while (*s && p < end) *p++ = *s++;
+	return p;
+}
+
+static volatile char *buf_hex64(volatile char *p, volatile char *end, uint64_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	int started = 0;
+	for (int s = 60; s >= 0; s -= 4) {
+		unsigned d = (unsigned)((v >> s) & 0xfu);
+		if (d || started || s == 0) {
+			started = 1;
+			p = buf_putc(p, end, hex[d]);
+		}
+	}
+	return p;
+}
+
+static void shim_filter_dual_bank(uintptr_t dtb, struct adt_chosen_mem *cmem, uint64_t *mem_size_inout)
+{
+	struct fdt_mem_range banks[16], resv[32];
+	int nb = 0, nr = 0;
+	if (!dtb || !cmem) return;
+	if (!fdt_memory_ranges(dtb, banks, 16, &nb, resv, 32, &nr) || nb <= 0) return;
+
+	if (cmem->fdt_map && cmem->fdt_map_len > 1) {
+		volatile char *p = cmem->fdt_map;
+		volatile char *end = cmem->fdt_map + cmem->fdt_map_len - 1;
+		p = buf_puts(p, end, "B:");
+		for (int i = 0; i < nb; i++) {
+			if (i) p = buf_putc(p, end, ',');
+			p = buf_hex64(p, end, banks[i].base);
+			p = buf_putc(p, end, '+');
+			p = buf_hex64(p, end, banks[i].size);
+		}
+		p = buf_puts(p, end, ";R:");
+		for (int i = 0; i < nr; i++) {
+			if (i) p = buf_putc(p, end, ',');
+			p = buf_hex64(p, end, resv[i].base);
+			p = buf_putc(p, end, '+');
+			p = buf_hex64(p, end, resv[i].size);
+		}
+		*p = '\0';
+	}
+
+	uint64_t ubase = cmem->dram_base ? *cmem->dram_base : 0;
+	uint64_t usize = cmem->dram_size ? *cmem->dram_size : 0;
+	if (ubase && usize) {
+		uint64_t best_uend = 0;
+		for (int i = 0; i < nb; i++) {
+			uint64_t b0 = banks[i].base, b1 = b0 + banks[i].size;
+			if (ubase >= b0 && ubase < b1) {
+				uint64_t uend = ubase + usize;
+				if (uend > b1) uend = b1;
+				for (int j = 0; j < nr; j++) {
+					uint64_t r0 = resv[j].base, r1 = r0 + resv[j].size;
+					if (r0 > ubase && r0 < uend && r1 > r0)
+						uend = r0;
+				}
+				uend &= ~((2ULL << 20) - 1ULL);
+				if (uend > ubase && uend - ubase > best_uend)
+					best_uend = uend - ubase;
+			}
+		}
+		if (best_uend > 0 && best_uend < usize) {
+			*cmem->dram_size = best_uend;
+			*mem_size_inout = best_uend;
+		}
+	}
+
+	if (cmem->low_base && cmem->low_size && *cmem->low_size > 0) {
+		uint64_t req_b = *cmem->low_base;
+		uint64_t req_e = req_b + *cmem->low_size;
+		uint64_t ceil_xpu = 0x84a00000ULL;
+		if (req_e > ceil_xpu) req_e = ceil_xpu;
+		struct fdt_mem_range cand[64];
+		int nc = 0;
+		for (int i = 0; i < nb && nc < 64; i++) {
+			uint64_t b0 = banks[i].base, b1 = b0 + banks[i].size;
+			if (b0 < req_b) b0 = req_b;
+			if (b1 > req_e) b1 = req_e;
+			if (b1 > b0) {
+				cand[nc].base = b0;
+				cand[nc].size = b1 - b0;
+				nc++;
+			}
+		}
+		for (int j = 0; j < nr; j++) {
+			uint64_t r0 = resv[j].base, r1 = r0 + resv[j].size;
+			int cur_nc = nc;
+			for (int k = 0; k < cur_nc; k++) {
+				uint64_t c0 = cand[k].base, c1 = c0 + cand[k].size;
+				if (cand[k].size == 0 || r1 <= c0 || r0 >= c1)
+					continue;
+				if (r0 > c0 && r1 < c1 && nc < 64) {
+					cand[nc].base = r1;
+					cand[nc].size = c1 - r1;
+					nc++;
+					cand[k].size = r0 - c0;
+				} else if (r0 <= c0 && r1 >= c1) {
+					cand[k].size = 0;
+				} else if (r0 > c0) {
+					cand[k].size = r0 - c0;
+				} else {
+					cand[k].base = r1;
+					cand[k].size = c1 - r1;
+				}
+			}
+		}
+		uint64_t best_b = 0, best_sz = 0;
+		const uint64_t align = 2ULL << 20;
+		for (int k = 0; k < nc; k++) {
+			if (cand[k].size == 0) continue;
+			uint64_t c0 = (cand[k].base + align - 1ULL) & ~(align - 1ULL);
+			uint64_t c1 = (cand[k].base + cand[k].size) & ~(align - 1ULL);
+			if (c1 > c0 && (c1 - c0) > best_sz) {
+				best_b = c0;
+				best_sz = c1 - c0;
+			}
+		}
+		*cmem->low_base = best_b;
+		*cmem->low_size = best_sz;
+		con_hex2("LOW_BANK", "base=", best_b, "size=", best_sz);
+	}
 }
 
 const char *loader_boot(uintptr_t dtb)
@@ -221,7 +401,16 @@ const char *loader_boot(uintptr_t dtb)
 #else
 	uint32_t boot_phys = 0x100;
 #endif
-	adt_walk_fix_cpus(adt_pa, 0, p->adt_size, boot_phys);
+	struct adt_chosen_mem cmem;
+	cmem.dram_base = 0;
+	cmem.dram_size = 0;
+	cmem.low_base = 0;
+	cmem.low_size = 0;
+	cmem.fdt_map = 0;
+	cmem.fdt_map_len = 0;
+	adt_walk_fix_cpus(adt_pa, 0, p->adt_size, boot_phys, &cmem);
+	uint64_t eff_mem_size = p->mem_size;
+	shim_filter_dual_bank(dtb, &cmem, &eff_mem_size);
 	con_hex2("BOOT_CPU", "mpidr=", boot_phys, "adt=", adt_pa);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_4K - 1) & ~(PAGE_4K - 1);
 	uintptr_t top = ba_pa + PAGE_4K;
@@ -234,7 +423,7 @@ const char *loader_boot(uintptr_t dtb)
 	ba->Version = 2;
 	ba->virtBase = p->virt_base;
 	ba->physBase = p->phys_base;
-	ba->memSize = p->mem_size;
+	ba->memSize = eff_mem_size;
 	ba->topOfKernelData = top;
 	ba->Video.v_baseAddr = FB_BASE;
 	ba->Video.v_display = 1;
@@ -246,7 +435,7 @@ const char *loader_boot(uintptr_t dtb)
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
 		ba->CommandLine[i] = p->cmdline[i];
-	ba->memSizeActual = p->mem_size;
+	ba->memSizeActual = eff_mem_size;
 	con_hex2("BOOTARG", "pa=", ba_pa, "top=", top);
 
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;

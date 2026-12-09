@@ -52,6 +52,8 @@ bool sgfx_ui_context_report(struct sgfx_ui_context *,struct sgfx_ui_report *);
 bool sgfx_ui_context_fail(struct sgfx_ui_context *,unsigned,uint32_t);
 bool sgfx_ui_context_attach(struct sgfx_ui_context *,uint32_t,void *,bool);
 bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *,uint32_t,void *,bool,uint32_t,uint32_t);
+bool sgfx_ui_context_attach_zerocopy(struct sgfx_ui_context *,uint32_t,void *,bool,uint32_t,uint32_t,uint32_t,
+    bool (*)(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t),bool (*)(void *,uint32_t,uint32_t *));
 bool sgfx_ui_context_refresh(struct sgfx_ui_context *,uint32_t);
 bool sgfx_ui_context_dirty(struct sgfx_ui_context *,uint32_t);
 bool sgfx_ui_context_flush(struct sgfx_ui_context *);

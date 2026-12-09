@@ -37,6 +37,8 @@ struct sgfx_ui_mesa_group *sgfx_ui_mesa_group_create(unsigned);
 bool sgfx_ui_mesa_group_retain(struct sgfx_ui_mesa_group *);
 bool sgfx_ui_mesa_group_release(struct sgfx_ui_mesa_group *);
 bool sgfx_ui_mesa_create_in_group(unsigned,struct sgfx_ui_mesa_group *,struct sgfx_ui_backend *);
+bool sgfx_ui_backend_bind_iosurface(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+bool sgfx_ui_backend_flush_iosurface(void *,uint32_t,uint32_t *);
 static inline void sgfx_ui_mesa_meta_lock(struct sgfx_ui_mesa *m)
 {if(m->group)pthread_mutex_lock(&m->group->lock);}
 static inline void sgfx_ui_mesa_meta_unlock(struct sgfx_ui_mesa *m)

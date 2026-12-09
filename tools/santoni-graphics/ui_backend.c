@@ -102,3 +102,17 @@ bool sgfx_ui_mesa_create_in_group(unsigned api,struct sgfx_ui_mesa_group *g,stru
     if(!sgfx_ui_gl_ops(&m->gl,&transfer)) {destroy(m);return false;}
     *out=(struct sgfx_ui_backend){m,current,destroy,backend_select,restore,transfer,backend_evict};return true;
 }
+bool sgfx_ui_backend_bind_iosurface(void *opaque,uint32_t texture,uint32_t surface_id,
+    uint32_t width,uint32_t height,uint32_t stride)
+{
+    struct sgfx_ui_mesa *m=opaque;uint32_t saved=0;
+    if(!m || !texture || !backend_select(opaque,texture,false,&saved))return false;
+    bool ok=sgfx_gles_bind_iosurface_target(m->gl.gles,texture,surface_id,width,height,stride);
+    bool restored=restore(opaque,saved,false);
+    return ok && restored;
+}
+bool sgfx_ui_backend_flush_iosurface(void *opaque,uint32_t surface_id,uint32_t *sequence)
+{
+    struct sgfx_ui_mesa *m=opaque;
+    return m && sgfx_gles_flush_async(m->gl.gles,surface_id,sequence);
+}

@@ -302,7 +302,24 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
     }
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
     GLenum err=glGetError();
-    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach_fmt(c,(uint32_t)texture,surface,inverted,gl_format,gl_type);
+    bool ok=false;
+    if(texture>0 && err==GL_NO_ERROR) {
+        uint32_t sid=(uint32_t)IOSurfaceGetID(surface);
+        size_t w=IOSurfaceGetWidth(surface),h=IOSurfaceGetHeight(surface);
+        size_t bpr=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
+        size_t planes=IOSurfaceGetPlaneCount(surface),alloc=IOSurfaceGetAllocSize(surface);
+        bool fmt_match=(surf_fmt==SGFX_UI_BGRA &&
+            (gl_format==0u || gl_format==GL_RGBA || gl_format==0x80e1u) &&
+            (gl_type==0u || gl_type==GL_UNSIGNED_BYTE || gl_type==0x8367u));
+        if(!inverted && target==GL_TEXTURE_2D && sid!=0 && fmt_match &&
+            planes<=1u && bpe==4u && (bpr&63u)==0u && w>0 && h>0 && w<=4096u && h<=4096u &&
+            bpr>=w*4u && alloc>0 && alloc<=SGFX_UI_MAX_BYTES) {
+            ok=sgfx_ui_context_attach_zerocopy(c,(uint32_t)texture,surface,false,gl_format,gl_type,sid,
+                sgfx_ui_backend_bind_iosurface,sgfx_ui_backend_flush_iosurface);
+        }
+        if(!ok)
+            ok=sgfx_ui_context_attach_fmt(c,(uint32_t)texture,surface,inverted,gl_format,gl_type);
+    }
     if(!ok) {
         static unsigned att_fail;
         if(++att_fail<=12) {
