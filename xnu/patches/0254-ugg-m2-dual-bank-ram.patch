@@ -226,10 +226,18 @@ index 6edfeef..e1d8011 100644
  	 * Initialize the stack protector for all future calls
  	 * to C code. Since kernel_bootstrap() eventually
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 724ba17..d929504 100644
+index 724ba17..fea1d74 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -2204,7 +2204,8 @@ pmap_bootstrap(
+@@ -397,6 +397,7 @@ unsigned int    free_two_page_size_tt_max MARK_AS_PMAP_DATA;
+ tt_free_entry_t *free_tt_list MARK_AS_PMAP_DATA;
+ unsigned int    free_tt_count MARK_AS_PMAP_DATA;
+ unsigned int    free_tt_max MARK_AS_PMAP_DATA;
++static pmap_paddr_t sweet_low_avail MARK_AS_PMAP_DATA = 0;
+ 
+ #define TT_FREE_ENTRY_NULL      ((tt_free_entry_t *) 0)
+ 
+@@ -2204,7 +2205,8 @@ pmap_bootstrap(
  
  	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
  
@@ -239,16 +247,7 @@ index 724ba17..d929504 100644
  	vm_last_phys = trunc_page(avail_end);
  
  	queue_init(&map_pmap_list);
-@@ -2589,6 +2590,8 @@ pmap_is_bad_ram(__unused ppnum_t ppn)
-  * Initialize the count of available pages. No lock needed here,
-  * as this code is called while kernel boot up is single threaded.
-  */
-+static pmap_paddr_t sweet_low_avail MARK_AS_PMAP_DATA = 0;
-+
- static void
- initialize_ram_ranges(void)
- {
-@@ -2599,6 +2602,9 @@ initialize_ram_ranges(void)
+@@ -2599,6 +2601,9 @@ initialize_ram_ranges(void)
  	assert(first == (first & ~PAGE_MASK));
  	assert(end == (end & ~PAGE_MASK));
  	avail_page_count = atop(end - first);
@@ -258,7 +257,7 @@ index 724ba17..d929504 100644
  
  	need_ram_ranges_init = false;
  }
-@@ -2620,7 +2626,8 @@ pmap_free_pages_span(
+@@ -2620,7 +2625,8 @@ pmap_free_pages_span(
  	if (need_ram_ranges_init) {
  		initialize_ram_ranges();
  	}
@@ -268,7 +267,7 @@ index 724ba17..d929504 100644
  }
  
  
-@@ -2641,6 +2648,13 @@ pmap_next_page(
+@@ -2641,6 +2647,13 @@ pmap_next_page(
  		initialize_ram_ranges();
  	}
  
@@ -282,7 +281,7 @@ index 724ba17..d929504 100644
  
  	if (first_avail != avail_end) {
  		*pnum = (ppnum_t)atop(first_avail);
-@@ -7446,6 +7460,10 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+@@ -7446,6 +7459,10 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
  	if (ptoa(last) < vm_first_phys) {
  		return FALSE;
  	}
@@ -510,7 +509,7 @@ index 84edbe4..a0ed8a8 100644
  	real_avail_end = avail_end;
  #endif
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 6394730..9c43a4a 100644
+index 6394730..7849293 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -1435,7 +1435,12 @@ pmap_startup(
@@ -527,18 +526,19 @@ index 6394730..9c43a4a 100644
  
  
  	vm_pages = (vm_page_t) pmap_steal_freeable_memory(npages * sizeof *vm_pages);
-@@ -1535,7 +1540,9 @@ pmap_startup(
+@@ -1535,7 +1540,10 @@ pmap_startup(
  
  	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
  	vm_pages_count = 0;
 -	for (i = 0; i < npages; i++) {
 +	unsigned int actual_pages_count = 0;
 +	unsigned int scan_cnt = 0;
++	unsigned int idx = 0;
 +	for (i = 0; scan_cnt < npages; scan_cnt++) {
  		/* Did we run out of pages? */
  		if (!pmap_next_page(&phys_page)) {
  			break;
-@@ -1552,12 +1559,23 @@ pmap_startup(
+@@ -1552,12 +1560,23 @@ pmap_startup(
  		}
  
  #if defined(__arm64__)
@@ -549,22 +549,22 @@ index 6394730..9c43a4a 100644
  			    (void *)vm_page_array_ending_addr, vm_first_phys_ppnum);
  		}
 -#endif /* defined(__arm64__) */
-+		unsigned int idx = (unsigned int)(phys_page - vm_first_phys_ppnum);
++		idx = (unsigned int)(phys_page - vm_first_phys_ppnum);
 +		assert(idx < npages);
 +		while (i < idx) {
 +			bzero(&vm_pages[i], sizeof(vm_pages[i]));
 +			vm_pages[i].vmp_wire_count = 1;
 +			vm_pages[i].vmp_q_state = VM_PAGE_NOT_ON_Q;
-+			VMP_ERROR_SET(&vm_pages[i], TRUE);
++			vm_pages[i].vmp_error = TRUE;
 +			i++;
 +		}
 +#else
-+		unsigned int idx = i;
++		idx = i;
 +#endif
  
  #if defined(__x86_64__)
  		/* The x86 clump freeing code requires increasing ppn's to work correctly */
-@@ -1565,16 +1583,18 @@ pmap_startup(
+@@ -1565,16 +1584,18 @@ pmap_startup(
  			assert(phys_page > vm_pages[i - 1].vmp_phys_page);
  		}
  #endif

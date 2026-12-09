@@ -137,7 +137,7 @@ class TestUggMilestones(unittest.TestCase):
         self.assertIn("arm_vm_physmap_add_bank", p254)
         self.assertIn("PTOV_TABLE_SIZE 12", p254)
         self.assertIn("pmap_free_pages_span()", p254)
-        self.assertIn("VMP_ERROR_SET", p254)
+        self.assertIn("vmp_error = TRUE", p254)
         self.assertIn("santoni_dump_smem_ram_table", p254)
 
         p255 = (ROOT / "xnu/patches/0255-ugg-m3-zerocopy-display-eagl.patch").read_text()

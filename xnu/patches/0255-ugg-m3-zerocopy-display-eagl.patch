@@ -379,7 +379,7 @@ index 5fed2b9..42d1da1 100644
          bool clean=sgpu_graphics_close(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
          if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index fb47b1e..36ccd60 100644
+index ddbac08..8a6b1dc 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -230,6 +230,10 @@ public:
@@ -393,7 +393,7 @@ index fb47b1e..36ccd60 100644
  class AppleARMBacklight : public IOService {
  	OSDeclareDefaultStructors(AppleARMBacklight);
  public:
-@@ -1308,17 +1312,28 @@ AppleCLCD::directPresent(const uint8_t *rec)
+@@ -1309,17 +1313,28 @@ AppleCLCD::directPresent(const uint8_t *rec)
  		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
  			uintptr_t va = s->kernelAddress();
  			if (va != 0) {
@@ -428,7 +428,7 @@ index fb47b1e..36ccd60 100644
  				}
  				ok = true;
  				IOLockLock(fLock);
-@@ -1464,6 +1479,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1465,6 +1480,7 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  	}
  	fConsShown = false;

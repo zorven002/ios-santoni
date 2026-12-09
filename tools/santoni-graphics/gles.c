@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include "pipe/p_screen.h"
-#include "pipe/p_format.h"
 #include "frontend/api.h"
 #include "state_tracker/st_context.h"
 #include "freedreno/drm/freedreno_drm_public.h"
