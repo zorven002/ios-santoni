@@ -14,7 +14,7 @@ Shader-driven iOS UI acceleration remains unproven on hardware.
 | --- | --- |
 | Boot and CPU display | iOS UI works on identified hardware builds |
 | Input | Touch, Power lock/wake and both volume buttons work on identified builds |
-| Delivery baseline | Four Cortex-A53 cores and a configured 30 Hz CPU display path |
+| Delivery baseline | 8 Cortex-A53 cores and a configured 60 Hz CPU display path |
 | GPU power and command processor | Power/clock checks and controlled command markers have hardware evidence |
 | GPU copies | Two full-screen offscreen BGRA copy/readback jobs have hardware evidence |
 | Panel presentation | GPU copies followed by CPU BGR24 presentation have hardware evidence |
