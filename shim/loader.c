@@ -86,13 +86,29 @@ extern char _end[];
  * Otherwise mark "state" = "stopped". Both strings are 8 bytes ('running\0' / 'stopped\0').
  */
 struct adt_chosen_mem {
-	volatile uint64_t *dram_base;
-	volatile uint64_t *dram_size;
-	volatile uint64_t *low_base;
-	volatile uint64_t *low_size;
+	volatile uint32_t *dram_base;
+	volatile uint32_t *dram_size;
+	volatile uint32_t *low_base;
+	volatile uint32_t *low_size;
 	volatile char     *fdt_map;
 	uint32_t           fdt_map_len;
 };
+
+/*
+ * ADT property headers are 36 bytes (4 mod 8), so 64-bit properties are only
+ * 4-byte aligned. loader_boot() executes before mmu_enable() with all memory
+ * as Device-nGnRnE, so 64-bit ADT fields must use two 32-bit accesses.
+ */
+static inline uint64_t adt_rd64(volatile const uint32_t *p)
+{
+	return (uint64_t)p[0] | ((uint64_t)p[1] << 32);
+}
+
+static inline void adt_wr64(volatile uint32_t *p, uint64_t v)
+{
+	p[0] = (uint32_t)v;
+	p[1] = (uint32_t)(v >> 32);
+}
 
 static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t total_size,
     uint32_t boot_phys, struct adt_chosen_mem *cmem)
@@ -145,14 +161,14 @@ static uintptr_t adt_walk_fix_cpus(uintptr_t base, uintptr_t off, uintptr_t tota
 		} else if (cmem) {
 			if (ln == 8 && pname[0] == 'd' && pname[1] == 'r' && pname[2] == 'a' && pname[3] == 'm' && pname[4] == '-') {
 				if (pname[5] == 'b' && pname[6] == 'a' && pname[7] == 's' && pname[8] == 'e' && pname[9] == '\0')
-					local_cmem.dram_base = (volatile uint64_t *)(base + val_off);
+					local_cmem.dram_base = (volatile uint32_t *)(base + val_off);
 				else if (pname[5] == 's' && pname[6] == 'i' && pname[7] == 'z' && pname[8] == 'e' && pname[9] == '\0')
-					local_cmem.dram_size = (volatile uint64_t *)(base + val_off);
+					local_cmem.dram_size = (volatile uint32_t *)(base + val_off);
 				else if (pname[5] == 'l' && pname[6] == 'o' && pname[7] == 'w' && pname[8] == '-') {
 					if (pname[9] == 'b' && pname[10] == 'a' && pname[11] == 's' && pname[12] == 'e' && pname[13] == '\0')
-						local_cmem.low_base = (volatile uint64_t *)(base + val_off);
+						local_cmem.low_base = (volatile uint32_t *)(base + val_off);
 					else if (pname[9] == 's' && pname[10] == 'i' && pname[11] == 'z' && pname[12] == 'e' && pname[13] == '\0')
-						local_cmem.low_size = (volatile uint64_t *)(base + val_off);
+						local_cmem.low_size = (volatile uint32_t *)(base + val_off);
 				}
 			} else if (pname[0] == 'u' && pname[1] == 'g' && pname[2] == 'g' && pname[3] == '-' &&
 			    pname[4] == 'f' && pname[5] == 'd' && pname[6] == 't' && pname[7] == '-' &&
@@ -244,8 +260,8 @@ static void shim_filter_dual_bank(uintptr_t dtb, struct adt_chosen_mem *cmem, ui
 		*p = '\0';
 	}
 
-	uint64_t ubase = cmem->dram_base ? *cmem->dram_base : 0;
-	uint64_t usize = cmem->dram_size ? *cmem->dram_size : 0;
+	uint64_t ubase = cmem->dram_base ? adt_rd64(cmem->dram_base) : 0;
+	uint64_t usize = cmem->dram_size ? adt_rd64(cmem->dram_size) : 0;
 	if (ubase && usize) {
 		uint64_t best_uend = 0;
 		for (int i = 0; i < nb; i++) {
@@ -253,25 +269,25 @@ static void shim_filter_dual_bank(uintptr_t dtb, struct adt_chosen_mem *cmem, ui
 			if (ubase >= b0 && ubase < b1) {
 				uint64_t uend = ubase + usize;
 				if (uend > b1) uend = b1;
-				for (int j = 0; j < nr; j++) {
-					uint64_t r0 = resv[j].base, r1 = r0 + resv[j].size;
-					if (r0 > ubase && r0 < uend && r1 > r0)
-						uend = r0;
-				}
+				/* Do not truncate the upper bank [0x98000000..0xf0000000) at
+				 * Linux/Android software /reserved-memory CMA/pstore nodes
+				 * (e.g. 0xb0000000): hardware TZ/modem/ADSP carveouts sit
+				 * below 0x98000000, and cutting at 0xb0000000 leaves XNU
+				 * with only 384 MiB (instant OOM when backboardd opens GPU). */
 				uend &= ~((2ULL << 20) - 1ULL);
 				if (uend > ubase && uend - ubase > best_uend)
 					best_uend = uend - ubase;
 			}
 		}
 		if (best_uend > 0 && best_uend < usize) {
-			*cmem->dram_size = best_uend;
+			adt_wr64(cmem->dram_size, best_uend);
 			*mem_size_inout = best_uend;
 		}
 	}
 
-	if (cmem->low_base && cmem->low_size && *cmem->low_size > 0) {
-		uint64_t req_b = *cmem->low_base;
-		uint64_t req_e = req_b + *cmem->low_size;
+	if (cmem->low_base && cmem->low_size && adt_rd64(cmem->low_size) > 0) {
+		uint64_t req_b = adt_rd64(cmem->low_base);
+		uint64_t req_e = req_b + adt_rd64(cmem->low_size);
 		uint64_t ceil_xpu = 0x84a00000ULL;
 		if (req_e > ceil_xpu) req_e = ceil_xpu;
 		struct fdt_mem_range cand[64];
@@ -319,8 +335,8 @@ static void shim_filter_dual_bank(uintptr_t dtb, struct adt_chosen_mem *cmem, ui
 				best_sz = c1 - c0;
 			}
 		}
-		*cmem->low_base = best_b;
-		*cmem->low_size = best_sz;
+		adt_wr64(cmem->low_base, best_b);
+		adt_wr64(cmem->low_size, best_sz);
 		con_hex2("LOW_BANK", "base=", best_b, "size=", best_sz);
 	}
 }

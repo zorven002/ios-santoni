@@ -183,13 +183,16 @@ int main(void)
 	size_t off = 0;
 	memcpy(adt_buf + off, hdr, 8); off += 8;
 	off = append_adt_prop(adt_buf, off, "name", "device-tree", 12);
-	uint32_t chdr[2] = { 6, 0 }; /* /chosen: 6 props, 0 children */
+	uint32_t chdr[2] = { 7, 0 }; /* /chosen: 7 props, 0 children */
 	memcpy(adt_buf + off, chdr, 8); off += 8;
 	off = append_adt_prop(adt_buf, off, "name", "chosen", 7);
+	uint64_t pad64 = 1;
+	off = append_adt_prop(adt_buf, off, "random-pad", &pad64, 8); /* 36+8=44 shifts following 64-bit props to 4 mod 8 */
 	uint64_t ubase = 0x98000000ULL, usize = 0x58000000ULL;
 	uint64_t lbase = 0x10000000ULL, lsize = 0x74a00000ULL;
 	char fmap[128];
 	memset(fmap, 0, sizeof(fmap));
+	assert(((off + 36) & 7u) == 4u);
 	off = append_adt_prop(adt_buf, off, "dram-base", &ubase, 8);
 	off = append_adt_prop(adt_buf, off, "dram-size", &usize, 8);
 	size_t lb_val_off = off + 36;
