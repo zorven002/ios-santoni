@@ -240,10 +240,21 @@ diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5598,6 +5598,65 @@
+@@ -5598,6 +5598,76 @@
  	    strcmp(exe, "/System/Library/CoreServices/iconservicesagent") == 0 ||
  	    strncmp(exe, "/Applications/", 14) == 0;
  }
++
++static bool
++ugg_exec_has_appex(const char *p)
++{
++	for (; *p; p++) {
++		if (p[0] == '.' && strncmp(p, ".appex/", 7) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
 +
 +/* Opt-in Metal app loader + App Store AMS unblock hook (santonigpu_metal=1 / santonigpu_store=1). */
 +static const char *
@@ -278,7 +289,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/ugg-store/libugg.store.dylib";
 +	}
 +	bool is_store_app = store_req && strcmp(exe, "/Applications/AppStore.app/AppStore") == 0;
-+	bool is_app = strstr(exe, ".appex/") == NULL && (
++	bool is_app = !ugg_exec_has_appex(exe) && (
 +	    strncmp(exe, "/private/var/containers/Bundle/Application/", 43) == 0 ||
 +	    strncmp(exe, "/var/containers/Bundle/Application/", 35) == 0 ||
 +	    strncmp(exe, "/Applications/", 14) == 0 ||
@@ -306,7 +317,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif
  
  __attribute__((noinline))
-@@ -5774,11 +5833,9 @@
+@@ -5774,11 +5844,9 @@
  	}
  
  #if defined(ARM64_BOARD_CONFIG_SANTONI)
@@ -321,7 +332,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		if (error) {
  			goto bad;
  		}
-@@ -5788,7 +5845,7 @@
+@@ -5788,7 +5856,7 @@
  		}
  		imgp->ip_argspace -= new_ptr_size;
  		imgp->ip_envc++;
@@ -342,10 +353,15 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      gfx_pool user,commands;
      gfx_lease leases[SGPU_GRAPHICS_BOS];
      sgpu_graphics core;
-@@ -135,10 +135,62 @@
+@@ -135,10 +135,67 @@
      return allowed;
  }
  
++static bool gfx_path_has_appex(const char *p)
++{
++    for(;*p;p++) if(p[0]=='.' && strncmp(p,".appex/",7)==0) return true;
++    return false;
++}
 +static bool __attribute__((noinline)) gfx_metal_app_task(proc_t process)
 +{
 +    if(!process || proc_pid(process)<=0)return false;
@@ -359,7 +375,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
 +        if(mp && (vfs_flags(mp)&MNT_ROOTFS)) {
 +            char path[MAXPATHLEN];
 +            int length=(int)sizeof(path);
-+            if(vn_getpath(executable,path,&length)==0 && !strstr(path,".appex/")) {
++            if(vn_getpath(executable,path,&length)==0 && !gfx_path_has_appex(path)) {
 +                if((uid==501 && (strncmp(path,"/private/var/containers/Bundle/Application/",43)==0 ||
 +                   strncmp(path,"/var/containers/Bundle/Application/",35)==0 ||
 +                   strncmp(path,"/Applications/",14)==0)) ||
@@ -406,7 +422,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
  }
  
  /* dyld-1042.1 DyldProcessConfig::Security uses bit1 for path variables
-@@ -338,7 +390,7 @@
+@@ -338,7 +395,7 @@
  class SantoniGraphicsClient:public IOUserClient {
      OSDeclareDefaultStructors(SantoniGraphicsClient);
      task_t fTask;
@@ -415,7 +431,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
  public:
      bool initWithTask(task_t,void *,UInt32) APPLE_KEXT_OVERRIDE;
      void free() APPLE_KEXT_OVERRIDE;
-@@ -358,11 +410,14 @@
+@@ -358,11 +415,14 @@
      PE_parse_boot_argn("santonigpu_ui",&ui,sizeof(ui));
      PE_parse_boot_argn("santonigpu_raster",&raster,sizeof(raster));
      PE_parse_boot_argn("santonigpu_gles",&gles,sizeof(gles));
@@ -433,7 +449,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      if (!gfx.lock) gfx.lock=IOLockAlloc();
      if (!gfx.lock) return false;
      setProperty(kIOUserClientClassKey,"SantoniGraphicsClient");registerService();
-@@ -371,17 +426,21 @@
+@@ -371,17 +431,21 @@
  }
  bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type)
  {
@@ -459,7 +475,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      if (!gfx.claimed && santoni_gpu_graphics_worker_ready() && sgpu_graphics_hw_ready()) {
          gfx.claimed=true;gfx.owner=owner;task_reference(owner);
          uint32_t profile=sgpu_graphics_hw_vm_profile();
-@@ -402,8 +461,12 @@
+@@ -402,8 +466,12 @@
              ops.faulted=gfx_faulted;ops.idle=gfx_idle;ops.now_us=gfx_now;ops.wait_us=gfx_wait;
              ok=sgpu_graphics_init(&gfx.core,(uint64_t)(uintptr_t)owner,&ops);
          }
@@ -474,7 +490,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      IOLockUnlock(gfx.lock);return ok;
  }
  IOReturn SantoniGraphicsClient::clientClose()
-@@ -413,10 +476,12 @@
+@@ -413,10 +481,12 @@
      if (!fClosed) {
          if(fObserver) {held=fTask;fTask=nullptr;}
          else {
@@ -490,7 +506,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
              }
              fTask=nullptr;
          }
-@@ -431,7 +496,7 @@
+@@ -431,7 +501,7 @@
  {
      if (!options || !out || !gfx.lock) return kIOReturnNotPermitted;
      IOLockLock(gfx.lock);
@@ -499,7 +515,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
          IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;
      }
      (void)fRenderer;IOReturn result=kIOReturnBadArgument;
-@@ -469,7 +534,7 @@
+@@ -469,7 +539,7 @@
          a->scalarOutput[4]=gfx.claimed && (gfx.core.closed || gfx.core.quarantined);
          IOLockUnlock(gfx.lock);return kIOReturnSuccess;
      }
@@ -508,7 +524,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      (void)fRenderer;
      if(!authorized) {IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;}
      uint32_t in=(selector==SG_GFX_NEW || selector==SG_GFX_IMPORT_SURFACE || selector==SG_GFX_SURFACE_FENCE)?2:
-@@ -491,8 +556,9 @@
+@@ -491,8 +561,9 @@
          output[0]=SGPU_GRAPHICS_UAPI_VERSION;output[1]=SGPU_PAGE;output[2]=SGPU_CHIPID;output[3]=SGPU_GMEM_BYTES;
          output[4]=gfx.core.va_base;output[5]=gfx.core.va_pages*SGPU_PAGE;output[6]=gfx.core.bo_bytes;
          output[7]=SGPU_GRAPHICS_IB_BYTES;output[8]=gfx.core.retained_pages*SGPU_PAGE;
@@ -520,7 +536,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
          /* This is audited-code availability for the explicit opt-in, never a
           * shader/pixel/hardware pass. The userspace renderer must self-test. */
          result=kIOReturnSuccess;break;
-@@ -585,7 +651,7 @@
+@@ -585,7 +656,7 @@
          bool already=false;
          for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
              sgpu_graphics_bo *b=&gfx.core.bo[i];
@@ -529,7 +545,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
              gfx_lease *l=gfx_lease_for(&b->memory);
              if (l && l->ext_id==sid) {
                  already=true;
-@@ -629,7 +695,7 @@
+@@ -629,7 +700,7 @@
              }
          }
          IOLockLock(gfx.lock);
@@ -538,7 +554,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
              gfx.core.closed || gfx.core.quarantined) {
              if (ext_pa) IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
              if (s) s->release();
-@@ -643,7 +709,7 @@
+@@ -643,7 +714,7 @@
          bool raced=false;
          for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
              sgpu_graphics_bo *b=&gfx.core.bo[i];
@@ -547,7 +563,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
              gfx_lease *l=gfx_lease_for(&b->memory);
              if (l && l->ext_id==sid) {
                  raced=true;
-@@ -703,13 +769,14 @@
+@@ -703,13 +774,14 @@
          return kIOReturnSuccess;
      }
      case SG_GFX_CLOSE: {

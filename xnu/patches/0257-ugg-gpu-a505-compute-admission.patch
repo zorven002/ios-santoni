@@ -569,7 +569,7 @@ diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rul
 diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
 --- a/iokit/Kernel/arm/SantoniGraphics.cpp
 +++ b/iokit/Kernel/arm/SantoniGraphics.cpp
-@@ -322,6 +322,7 @@
+@@ -327,6 +327,7 @@
      memcpy(gfx.snapshots,s,ns*sizeof(*s));gfx.snapshot_count=ns;
      if(gfx.raster_enabled) {
          uint64_t t0=gfx_prof_now_us();
@@ -577,7 +577,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
          bool ok=sgpu_raster_prepare_batch(&gfx.raster,gfx.policy.vm_profile,s,ns,r,nr,ranges,count);
          gfx.prof_prep_us+=gfx_prof_now_us()-t0;
          if(ok) {
-@@ -360,6 +361,7 @@
+@@ -365,6 +366,7 @@
      static uint32_t val_reject_logs=0;
      if(gfx.raster_enabled) {
          if(gfx.prepared_ok) {gfx.prepared_ok=false;return true;}
@@ -585,7 +585,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
          bool ok=sgpu_raster_validate_batch(&gfx.raster,gfx.policy.vm_profile,snapshots,ns,roots,count,ranges,nr);
          if(!ok && val_reject_logs<64) {
              val_reject_logs++;
-@@ -558,7 +560,7 @@
+@@ -563,7 +565,7 @@
          output[7]=SGPU_GRAPHICS_IB_BYTES;output[8]=gfx.core.retained_pages*SGPU_PAGE;
          output[9]=(gfx.gles_enabled && gfx.raster_enabled && gfx.core.initialized &&
              !gfx.core.closed && !gfx.core.quarantined && gfx.policy.vm_profile==SGPU_GRAPHICS_VM_WIDE)
