@@ -69,14 +69,7 @@ jobs:
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
-          brew install llvm
-          LLVM_PREFIX=$(brew --prefix llvm)
-          mkdir host-llvm-bin
-          for TOOL in llvm-objdump llvm-nm llvm-mc; do
-            ln -s "$LLVM_PREFIX/bin/$TOOL" "host-llvm-bin/$TOOL"
-          done
-          echo "$GITHUB_WORKSPACE/host-llvm-bin" >> "$GITHUB_PATH"
-          "$LLVM_PREFIX/bin/llvm-objdump" --version
+          xcrun clang --version
 
       - name: Fetch the pinned Mesa host-test dependency
         run: |
@@ -128,7 +121,17 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for pkg in jq gum bash cmake ninja ccache; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install --force-bottle "$pkg" || true
+            fi
+          done
+          # Ensure gum exists even if no Intel bottle is published (dxb/build.sh uses gum only for log styling)
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) printf "%%s " "$a" ;; esac; done; printf "\\n"\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh only checks that xcodes exists; select preinstalled Xcode explicitly.
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
@@ -145,7 +148,11 @@ jobs:
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            if command -v ccache >/dev/null 2>&1; then
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            else
+              printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            fi
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
@@ -165,9 +172,9 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
           set -o pipefail
-          ccache -z
+          command -v ccache >/dev/null 2>&1 && ccache -z || true
           bash build.sh 2>&1 | tee ../build.log
-          ccache -s
+          command -v ccache >/dev/null 2>&1 && ccache -s || true
 
       - name: Fail if any Santoni bring-up patch was skipped
         if: always()
