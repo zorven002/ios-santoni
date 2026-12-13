@@ -111,26 +111,7 @@ index cfa1596..ddbac08 100644
  					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x)\n",
  					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt);
  				}
-@@ -687,22 +690,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
- 		}
- 	}
- 	/* frames replaced at the previous vsync have been latched by now */
--	SweetSurface *retire[4];
--	memcpy(retire, fb->fRetireHold, sizeof(retire));
--	bzero(fb->fRetireHold, sizeof(fb->fRetireHold));
--	IOLockUnlock(fb->fLock);
--	sweet_hold_set(retire, false);
-+	if (fb->fBpp != 3 || !fb->fScanDirect) {
-+		SweetSurface *retire[4] = {};
-+		IOLockLock(fb->fLock);
-+		memcpy(retire, fb->fRetireHold, sizeof(retire));
-+		bzero(fb->fRetireHold, sizeof(fb->fRetireHold));
-+		IOLockUnlock(fb->fLock);
-+		sweet_hold_set(retire, false);
-+	}
- 	if (fb->fConsShown && sweet_console_copy_dirty(fb->backBuffer())) {
- 		fb->flipBack();
- 	}
+@@ -698,11 +701,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	if (rec != NULL) {
  		fb->present(rec);
  		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
@@ -150,7 +131,7 @@ index cfa1596..ddbac08 100644
  			sweet_hold_set(taken, false);
  		} else {
  			IOLockLock(fb->fLock);
-@@ -1250,6 +1259,7 @@ AppleCLCD::flipBack(void)
+@@ -1250,6 +1256,7 @@ AppleCLCD::flipBack(void)
  void
  AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
  {

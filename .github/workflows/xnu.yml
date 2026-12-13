@@ -127,6 +127,11 @@ jobs:
               brew install --force-bottle "$pkg" || true
             fi
           done
+          # Ensure ccache exists (official universal macOS release binary) if no Intel bottle is published
+          if ! command -v ccache >/dev/null 2>&1; then
+            curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz | tar -xz -C /tmp && \
+              sudo install -m 0755 /tmp/ccache-4.10.2-darwin/ccache /usr/local/bin/ccache || true
+          fi
           # Ensure gum exists even if no Intel bottle is published (dxb/build.sh uses gum only for log styling)
           if ! command -v gum >/dev/null 2>&1; then
             printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) printf "%%s " "$a" ;; esac; done; printf "\\n"\n' | sudo tee /usr/local/bin/gum >/dev/null
