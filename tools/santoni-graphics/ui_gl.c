@@ -21,36 +21,48 @@ static bool gl_finish(void *context)
 {
     struct sgfx_ui_gl *c=context;
     if(!gl_current(c))return false;
-    glFinish();return gl_ok(c);
+    glFinish();
+    if(!gl_ok(c))return false;
+    if(!sgfx_gles_wait_idle(c->gles)) {c->failed=true;return false;}
+    return true;
+}
+static bool gl_wait_idle(void *context)
+{
+    struct sgfx_ui_gl *c=context;
+    if(!c || c->failed)return false;
+    if(!sgfx_gles_wait_idle(c->gles)) {c->failed=true;return false;}
+    return true;
 }
 struct pixel_state {GLint alignment,buffer,row_length,skip_rows,skip_pixels;};
 static bool pixel_begin(struct sgfx_ui_gl *c,bool pack,struct pixel_state *s)
 {
+    bool es3=sgfx_gles_api(c->gles)>=3;
     glGetIntegerv(pack?GL_PACK_ALIGNMENT:GL_UNPACK_ALIGNMENT,&s->alignment);
-    if(sgfx_gles_api(c->gles)>=3) {
+    if(es3) {
         glGetIntegerv(pack?GL_PIXEL_PACK_BUFFER_BINDING:GL_PIXEL_UNPACK_BUFFER_BINDING,&s->buffer);
         glGetIntegerv(pack?GL_PACK_ROW_LENGTH:GL_UNPACK_ROW_LENGTH,&s->row_length);
         glGetIntegerv(pack?GL_PACK_SKIP_ROWS:GL_UNPACK_SKIP_ROWS,&s->skip_rows);
         glGetIntegerv(pack?GL_PACK_SKIP_PIXELS:GL_UNPACK_SKIP_PIXELS,&s->skip_pixels);
     }
     if(!gl_ok(c))return false;
-    if(sgfx_gles_api(c->gles)>=3) {
-        glBindBuffer(pack?GL_PIXEL_PACK_BUFFER:GL_PIXEL_UNPACK_BUFFER,0);
-        glPixelStorei(pack?GL_PACK_ROW_LENGTH:GL_UNPACK_ROW_LENGTH,0);
-        glPixelStorei(pack?GL_PACK_SKIP_ROWS:GL_UNPACK_SKIP_ROWS,0);
-        glPixelStorei(pack?GL_PACK_SKIP_PIXELS:GL_UNPACK_SKIP_PIXELS,0);
+    if(es3) {
+        if(s->buffer)glBindBuffer(pack?GL_PIXEL_PACK_BUFFER:GL_PIXEL_UNPACK_BUFFER,0);
+        if(s->row_length)glPixelStorei(pack?GL_PACK_ROW_LENGTH:GL_UNPACK_ROW_LENGTH,0);
+        if(s->skip_rows)glPixelStorei(pack?GL_PACK_SKIP_ROWS:GL_UNPACK_SKIP_ROWS,0);
+        if(s->skip_pixels)glPixelStorei(pack?GL_PACK_SKIP_PIXELS:GL_UNPACK_SKIP_PIXELS,0);
     }
-    glPixelStorei(pack?GL_PACK_ALIGNMENT:GL_UNPACK_ALIGNMENT,4);
+    if(s->alignment!=4)glPixelStorei(pack?GL_PACK_ALIGNMENT:GL_UNPACK_ALIGNMENT,4);
     return gl_ok(c);
 }
-static bool pixel_end(struct sgfx_ui_gl *c,bool pack,const struct pixel_state *s)
+static bool pixel_end(struct sgfx_ui_gl *c,bool pack,const struct pixel_state *s,GLint cur_row_len)
 {
-    glPixelStorei(pack?GL_PACK_ALIGNMENT:GL_UNPACK_ALIGNMENT,s->alignment);
-    if(sgfx_gles_api(c->gles)>=3) {
-        glPixelStorei(pack?GL_PACK_ROW_LENGTH:GL_UNPACK_ROW_LENGTH,s->row_length);
-        glPixelStorei(pack?GL_PACK_SKIP_ROWS:GL_UNPACK_SKIP_ROWS,s->skip_rows);
-        glPixelStorei(pack?GL_PACK_SKIP_PIXELS:GL_UNPACK_SKIP_PIXELS,s->skip_pixels);
-        glBindBuffer(pack?GL_PIXEL_PACK_BUFFER:GL_PIXEL_UNPACK_BUFFER,(GLuint)s->buffer);
+    bool es3=sgfx_gles_api(c->gles)>=3;
+    if(s->alignment!=4)glPixelStorei(pack?GL_PACK_ALIGNMENT:GL_UNPACK_ALIGNMENT,s->alignment);
+    if(es3) {
+        if(s->row_length!=cur_row_len)glPixelStorei(pack?GL_PACK_ROW_LENGTH:GL_UNPACK_ROW_LENGTH,s->row_length);
+        if(s->skip_rows)glPixelStorei(pack?GL_PACK_SKIP_ROWS:GL_UNPACK_SKIP_ROWS,s->skip_rows);
+        if(s->skip_pixels)glPixelStorei(pack?GL_PACK_SKIP_PIXELS:GL_UNPACK_SKIP_PIXELS,s->skip_pixels);
+        if(s->buffer)glBindBuffer(pack?GL_PIXEL_PACK_BUFFER:GL_PIXEL_UNPACK_BUFFER,(GLuint)s->buffer);
     }
     return gl_ok(c);
 }
@@ -60,7 +72,23 @@ static bool gl_upload(void *context,uint32_t width,uint32_t height,const uint8_t
     if(!gl_current(c) || !pixel_begin(c,false,&saved))return false;
     glTexImage2D(GL_TEXTURE_2D,0,sgfx_gles_api(c->gles)>=3?GL_RGBA8:GL_RGBA,
         (GLsizei)width,(GLsizei)height,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
-    bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved);return ok && restored;
+    bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved,0);return ok && restored;
+}
+static int gl_upload_direct(void *context,uint32_t width,uint32_t height,uint32_t stride,
+    uint32_t gl_fmt,const uint8_t *pixels)
+{
+    struct sgfx_ui_gl *c=context;
+    unsigned api=sgfx_gles_api(c->gles);
+    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
+    struct pixel_state saved={0};
+    if(!gl_current(c) || !pixel_begin(c,false,&saved))return -1;
+    GLint row_len=0;
+    if(api>=3 && stride!=width*4u) {row_len=(GLint)(stride/4u);glPixelStorei(GL_UNPACK_ROW_LENGTH,row_len);}
+    GLint internal=(gl_fmt==0x80e1u)?0x80e1:(api>=3?GL_RGBA8:GL_RGBA);
+    glTexImage2D(GL_TEXTURE_2D,0,internal,(GLsizei)width,(GLsizei)height,0,
+        (GLenum)gl_fmt,GL_UNSIGNED_BYTE,pixels);
+    bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved,row_len);
+    return (ok && restored)?1:-1;
 }
 static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pixels)
 {
@@ -71,13 +99,37 @@ static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pi
     GLenum status=glCheckFramebufferStatus(sgfx_gles_api(c->gles)>=3?GL_READ_FRAMEBUFFER:GL_FRAMEBUFFER);
     if(status!=GL_FRAMEBUFFER_COMPLETE) {
         if(!c->first_framebuffer_status)c->first_framebuffer_status=status;
-        c->failed=true;(void)pixel_end(c,true,&saved);return false;
+        c->failed=true;(void)pixel_end(c,true,&saved,0);return false;
     }
     glReadPixels(0,0,(GLsizei)width,(GLsizei)height,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
-    bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved);return ok && restored;
+    bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved,0);return ok && restored;
+}
+static int gl_readback_bgra(void *context,uint32_t width,uint32_t height,uint32_t stride,uint8_t *pixels)
+{
+    struct sgfx_ui_gl *c=context;
+    unsigned api=sgfx_gles_api(c->gles);
+    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
+    struct pixel_state saved={0};
+    if(!gl_current(c) || !pixel_begin(c,true,&saved))return -1;
+    GLenum status=glCheckFramebufferStatus(api>=3?GL_READ_FRAMEBUFFER:GL_FRAMEBUFFER);
+    if(status!=GL_FRAMEBUFFER_COMPLETE) {
+        if(!c->first_framebuffer_status)c->first_framebuffer_status=status;
+        c->failed=true;(void)pixel_end(c,true,&saved,0);return -1;
+    }
+    GLint row_len=0;
+    if(api>=3 && stride!=width*4u) {row_len=(GLint)(stride/4u);glPixelStorei(GL_PACK_ROW_LENGTH,row_len);}
+    glReadPixels(0,0,(GLsizei)width,(GLsizei)height,0x80e1u,GL_UNSIGNED_BYTE,pixels);
+    bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved,row_len);
+    return (ok && restored)?1:-1;
 }
 bool sgfx_ui_gl_ops(struct sgfx_ui_gl *context,struct sgfx_ui_transfer_ops *ops)
 {
     if(!context || !ops || !context->gles || context->failed)return false;
-    *ops=(struct sgfx_ui_transfer_ops){context,gl_upload,gl_finish,gl_readback,gl_fence};return true;
+    *ops=(struct sgfx_ui_transfer_ops){
+        .context=context,.upload_rgba=gl_upload,.finish=gl_finish,
+        .read_rgba=gl_readback,.fence_status=gl_fence,
+        .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra,
+        .wait_idle=gl_wait_idle
+    };
+    return true;
 }

@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 1f99f36..ad6f547 100644
+index 1f99f36..393c3b2 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -12,6 +12,13 @@
@@ -33,11 +33,46 @@ index 1f99f36..ad6f547 100644
     if (!bo)
        return NULL;
  
+@@ -633,6 +650,10 @@ __fd_bo_map(struct fd_bo *bo)
+          bo->map = NULL;
+       }
+    }
++#ifdef SANTONI_GFX_MESA
++   if (bo->map)
++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
++#endif
+ 
+    return bo->map;
+ }
+@@ -680,11 +701,24 @@ fd_bo_prefer_upload(struct fd_bo *bo, unsigned len)
+ }
+ 
+ /* a bit odd to take the pipe as an arg, but it's a, umm, quirk of kgsl.. */
++#ifdef SANTONI_GFX_MESA
++void
++fd_bo_mark_dirty(struct fd_bo *bo)
++{
++   if (bo)
++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
++}
++#endif
++
+ int
+ fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
+ {
+    enum fd_bo_state state = fd_bo_state(bo);
+ 
++#ifdef SANTONI_GFX_MESA
++   if (op & FD_BO_PREP_WRITE)
++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
++#endif
+    if (state == FD_BO_STATE_IDLE)
+       return 0;
+ 
 diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
-index a656267..b5f2ca5 100644
 --- a/src/freedreno/drm/freedreno_bo_cache.c
 +++ b/src/freedreno/drm/freedreno_bo_cache.c
-@@ -19,8 +19,10 @@
+@@ -19,8 +19,12 @@
     } while (0)
  
  static void
@@ -46,20 +81,24 @@ index a656267..b5f2ca5 100644
 +                      struct fd_bo *bo)
  {
 +   cache->cached_bytes -= bo->size;
++   if (cache->cached_count)
++      cache->cached_count--;
     list_delinit(&bo->node);
     bucket->count--;
  }
-@@ -95,6 +97,9 @@ fd_bo_cache_init(struct fd_bo_cache *cache, int coarse, const char *name)
+@@ -95,6 +99,11 @@ fd_bo_cache_init(struct fd_bo_cache *cac
     unsigned long size, cache_max_size = 64 * 1024 * 1024;
  
     cache->name = name;
 +   cache->cached_bytes = 0;
-+   /* Tuned for Santoni/ugg 24 MiB wide GPU BO pool (ported from ios-sweet_k6a). */
-+   cache->cache_limit = (coarse ? 2u : 6u) * 1024u * 1024u;
++   cache->cached_count = 0;
++   /* Tuned for Santoni/ugg 192 MiB wide GPU BO pool + 1024 handle table (Chlorophyll). */
++   cache->cache_limit = (coarse ? 16u : 48u) * 1024u * 1024u;
++   cache->count_limit = coarse ? 48u : 192u;
     simple_mtx_init(&cache->lock, mtx_plain);
  
     /* OK, so power of two buckets was too wasteful of memory.
-@@ -127,14 +132,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+@@ -127,14 +136,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *
  {
     int i, cnt = 0;
  
@@ -79,7 +118,18 @@ index a656267..b5f2ca5 100644
     for (i = 0; i < cache->num_buckets; i++) {
        struct fd_bo_bucket *bucket = &cache->cache_bucket[i];
        struct fd_bo *bo;
-@@ -152,7 +159,7 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+@@ -142,8 +153,8 @@ fd_bo_cache_cleanup(struct fd_bo_cache *
+       while (!list_is_empty(&bucket->list)) {
+          bo = first_bo(&bucket->list);
+ 
+-         /* keep things in cache for at least 1 second: */
+-         if (time && ((time - bo->free_time) <= 1))
++         /* keep things in cache for at least 15 seconds (Chlorophyll): */
++         if (time && ((time - bo->free_time) <= 15))
+             break;
+ 
+          if (cnt == 0) {
+@@ -152,7 +163,7 @@ fd_bo_cache_cleanup(struct fd_bo_cache *
           }
  
           VG_BO_OBTAIN(bo);
@@ -88,7 +138,7 @@ index a656267..b5f2ca5 100644
           bucket->expired++;
           list_addtail(&bo->node, &freelist);
           fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_NONE);
-@@ -168,8 +175,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+@@ -168,8 +179,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *
        BO_CACHE_LOG(cache, "cache cleaned %u BOs", cnt);
        dump_cache_stats(cache);
     }
@@ -97,7 +147,7 @@ index a656267..b5f2ca5 100644
  }
  
  static struct fd_bo_bucket *
-@@ -191,7 +196,8 @@ get_bucket(struct fd_bo_cache *cache, uint32_t size)
+@@ -191,7 +200,8 @@ get_bucket(struct fd_bo_cache *cache, ui
  }
  
  static struct fd_bo *
@@ -107,7 +157,23 @@ index a656267..b5f2ca5 100644
  {
     struct fd_bo *bo = NULL;
  
-@@ -208,7 +214,7 @@ find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
+@@ -203,14 +213,26 @@ find_in_bucket(struct fd_bo_bucket *buck
+     * (MRU, since likely to be in GPU cache), rather than head (LRU)..
+     */
+    foreach_bo (entry, &bucket->list) {
++#ifdef SANTONI_GFX_MESA
++      /* Chlorophyll: match flags first and skip busy entries so idle textures
++       * are not hidden behind an in-flight upload/command BO in the same bucket. */
++      if (entry->alloc_flags != flags)
++         continue;
++      if (fd_bo_state(entry) != FD_BO_STATE_IDLE)
++         continue;
++      bo = entry;
++      bo_remove_from_bucket(cache, bucket, bo);
++      break;
++#else
+       if (fd_bo_state(entry) != FD_BO_STATE_IDLE) {
+          break;
        }
        if (entry->alloc_flags == flags) {
           bo = entry;
@@ -115,8 +181,11 @@ index a656267..b5f2ca5 100644
 +         bo_remove_from_bucket(cache, bucket, bo);
           break;
        }
++#endif
     }
-@@ -235,7 +241,7 @@ retry:
+ 
+    return bo;
+@@ -235,7 +257,7 @@ retry:
     if (bucket) {
        *size = bucket->size;
        simple_mtx_lock(&cache->lock);
@@ -125,12 +194,13 @@ index a656267..b5f2ca5 100644
        simple_mtx_unlock(&cache->lock);
        if (bo) {
           VG_BO_OBTAIN(bo);
-@@ -280,9 +286,14 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+@@ -280,9 +302,16 @@ fd_bo_cache_free(struct fd_bo_cache *cac
        clock_gettime(CLOCK_MONOTONIC, &time);
  
        bo->free_time = time.tv_sec;
 +      simple_mtx_lock(&cache->lock);
-+      if (bo->size > cache->cache_limit - cache->cached_bytes) {
++      if (cache->cached_count >= cache->count_limit ||
++          bo->size > cache->cache_limit - cache->cached_bytes) {
 +         simple_mtx_unlock(&cache->lock);
 +         return -1;
 +      }
@@ -138,21 +208,10 @@ index a656267..b5f2ca5 100644
  
 -      simple_mtx_lock(&cache->lock);
 +      cache->cached_bytes += bo->size;
++      cache->cached_count++;
        list_addtail(&bo->node, &bucket->list);
        bucket->count++;
        simple_mtx_unlock(&cache->lock);
-diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
-index 4354f3c..b65c21c 100644
---- a/src/freedreno/drm/freedreno_priv.h
-+++ b/src/freedreno/drm/freedreno_priv.h
-@@ -113,6 +113,7 @@ struct fd_bo_cache {
-    simple_mtx_t lock;
-    struct fd_bo_bucket cache_bucket[14 * 4];
-    int num_buckets;
-+   uint32_t cached_bytes, cache_limit;
-    time_t time;
- };
- 
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
 index 5ce05a2..6ac08cb 100644
 --- a/src/freedreno/drm/freedreno_device.c
@@ -160,7 +219,7 @@ index 5ce05a2..6ac08cb 100644
 @@ -19,6 +19,12 @@
  #include "freedreno_drm_perfetto.h"
  #include "freedreno_priv.h"
-
+ 
 +#ifdef SANTONI_GFX_MESA
 +#include "santoni_drm.h"
 +#define os_dupfd_cloexec sgfx_drm_dup
@@ -170,6 +229,32 @@ index 5ce05a2..6ac08cb 100644
  struct fd_device *msm_device_new(int fd, drmVersionPtr version);
  #ifdef HAVE_FREEDRENO_VIRTIO
  struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 4cc3391..abc485c 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -304,6 +304,9 @@ void *fd_bo_map(struct fd_bo *bo);
+ void fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len);
+ bool fd_bo_prefer_upload(struct fd_bo *bo, unsigned len);
+ int fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op);
++#ifdef SANTONI_GFX_MESA
++void fd_bo_mark_dirty(struct fd_bo *bo);
++#endif
+ bool fd_bo_is_cached(struct fd_bo *bo);
+ void fd_bo_set_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
+ int fd_bo_get_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 4354f3c..8d41f7c 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -113,6 +113,7 @@ struct fd_bo_cache {
+    simple_mtx_t lock;
+    struct fd_bo_bucket cache_bucket[14 * 4];
+    int num_buckets;
++   uint32_t cached_bytes, cache_limit, cached_count, count_limit;
+    time_t time;
+ };
+ 
 diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
 index ffaf6c9..ae3d864 100644
 --- a/src/freedreno/drm/meson.build
@@ -177,7 +262,7 @@ index ffaf6c9..ae3d864 100644
 @@ -62,6 +62,12 @@ if freedreno_kmds.contains('virtio')
    ]
  endif
-
+ 
 +# msm has no virtio transport dependency (also when built for iOS).
 +libfreedreno_vdrm_link = []
 +if freedreno_kmds.contains('virtio')
@@ -195,24 +280,24 @@ index ffaf6c9..ae3d864 100644
 +  link_with : libfreedreno_vdrm_link,
    build_by_default : false,
  )
-
+ 
 diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
-index d2608a1..cf0a9a1 100644
+index d2608a1..58052a3 100644
 --- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 +++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 @@ -41,6 +41,10 @@ flush_submit_list(struct list_head *submit_list)
     }
-
+ 
     struct drm_msm_gem_submit_cmd cmds[nr_cmds];
 +#ifdef SANTONI_GFX_MESA
 +   /* nr_relocs == 0 still requires pointer-free reserved fields to be zero. */
 +   memset(cmds, 0, sizeof(cmds));
 +#endif
-
+ 
     unsigned cmd_idx = 0;
-
+ 
 @@ -118,6 +122,13 @@ flush_submit_list(struct list_head *submit_list)
-
+ 
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
        submit_bos[i].flags = fd_submit->bos[i]->reloc_flags;
 +#ifdef SANTONI_GFX_MESA
@@ -225,6 +310,20 @@ index d2608a1..cf0a9a1 100644
        submit_bos[i].handle = fd_submit->bos[i]->handle;
        submit_bos[i].presumed = 0;
     }
+@@ -131,6 +142,13 @@ flush_submit_list(struct list_head *submit_list)
+ 
+    ret = drmCommandWriteRead(pipe->dev->fd, DRM_MSM_GEM_SUBMIT, &req,
+                              sizeof(req));
++#ifdef SANTONI_GFX_MESA
++   if (ret == -ENOMEM) {
++      fd_device_purge(pipe->dev);
++      ret = drmCommandWriteRead(pipe->dev->fd, DRM_MSM_GEM_SUBMIT, &req,
++                                sizeof(req));
++   }
++#endif
+    if (ret) {
+       ERROR_MSG("submit failed: %d (%s)", ret, strerror(errno));
+       msm_dump_submit(&req);
 diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
 index 1d35b43..447706b 100644
 --- a/src/freedreno/ir3/ir3_disk_cache.c
@@ -239,14 +338,14 @@ index 1d35b43..447706b 100644
 +#else
     if (ir3_shader_debug & IR3_DBG_NOCACHE)
        return;
-
+ 
 @@ -46,6 +50,7 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
-
+ 
     uint64_t driver_flags = ir3_shader_debug_hash_key();
     compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
 +#endif
  }
-
+ 
  void
 diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
 index 29e1bc4..29e780d 100644
@@ -255,12 +354,70 @@ index 29e1bc4..29e780d 100644
 @@ -22,7 +22,7 @@ subdir('ir2')
  subdir('ir3')
  subdir('fdl')
-
+ 
 -if system_has_kms_drm
 +if system_has_kms_drm or host_machine.system() == 'darwin'
    subdir('drm')
  endif
-
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index a77d083..fba814c 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -669,7 +669,15 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+    pctx->texture_barrier = fd_texture_barrier;
+    pctx->memory_barrier = fd_memory_barrier;
+ 
++#ifdef SANTONI_GFX_MESA
++   pctx->stream_uploader = u_upload_create(pctx, 256 * 1024,
++                                           PIPE_BIND_VERTEX_BUFFER |
++                                           PIPE_BIND_INDEX_BUFFER |
++                                           PIPE_BIND_CONSTANT_BUFFER,
++                                           PIPE_USAGE_STREAM, 0);
++#else
+    pctx->stream_uploader = u_upload_create_default(pctx);
++#endif
+    if (!pctx->stream_uploader)
+       goto fail;
+    pctx->const_uploader = pctx->stream_uploader;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 4a1dc73..622e1d8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -666,6 +666,10 @@ fd_resource_transfer_flush_region(struct pipe_context *pctx,
+       util_range_add(&rsc->b.b, &rsc->valid_buffer_range,
+                      ptrans->box.x + box->x,
+                      ptrans->box.x + box->x + box->width);
++#ifdef SANTONI_GFX_MESA
++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
++      fd_bo_mark_dirty(rsc->bo);
++#endif
+ }
+ 
+ static void
+@@ -721,6 +725,10 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+       fd_bo_upload(rsc->bo, trans->upload_ptr, ptrans->box.x, ptrans->box.width);
+       free(trans->upload_ptr);
+    }
++#ifdef SANTONI_GFX_MESA
++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
++      fd_bo_mark_dirty(rsc->bo);
++#endif
+ 
+    util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
+                   ptrans->box.x + ptrans->box.width);
+@@ -1550,7 +1558,11 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
+    if (is_a6xx(screen) || is_a5xx(screen))
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 6);
+    else
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 5);
++#ifdef SANTONI_GFX_MESA
++   if (is_a5xx(screen) && FD_DBG(NOTILE))
++      rsc->layout.pitchalign = 6;
++#endif
+ 
+    if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+        fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
 diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
 index e41699a..24e3ddf 100644
 --- a/src/gallium/drivers/freedreno/freedreno_screen.c
@@ -272,7 +429,7 @@ index e41699a..24e3ddf 100644
 +#ifndef SANTONI_GFX_MESA
  #include <sys/sysinfo.h>
 +#endif
-
+ 
  #include "freedreno_fence.h"
  #include "freedreno_perfetto.h"
 @@ -695,6 +697,11 @@ fd_init_screen_caps(struct fd_screen *screen)
@@ -288,19 +445,19 @@ index e41699a..24e3ddf 100644
     caps->cull_distance = is_a6xx(screen);
     caps->shader_stencil_export = is_a6xx(screen);
 @@ -990,6 +997,9 @@ fd_screen_create(int fd,
-
+ 
     if (fd_device_version(dev) >= FD_VERSION_ROBUSTNESS)
        screen->has_robustness = true;
 +#ifdef SANTONI_GFX_MESA
 +   screen->has_robustness = false; /* no DRM reset/context fault query is emulated */
 +#endif
-
+ 
     screen->has_syncobj = fd_has_syncobj(screen->dev);
-
+ 
 @@ -1004,9 +1014,15 @@ fd_screen_create(int fd,
     screen->driconf.dual_color_blend_by_location =
           driQueryOptionb(config->options, "dual_color_blend_by_location");
-
+ 
 +#ifdef SANTONI_GFX_MESA
 +   uint64_t physical_memory = 0;
 +   os_get_total_physical_memory(&physical_memory);
@@ -310,7 +467,7 @@ index e41699a..24e3ddf 100644
     sysinfo(&si);
     screen->ram_size = si.totalram;
 +#endif
-
+ 
     DBG("Pipe Info:");
     DBG(" GPU-id:          %s", fd_dev_name(screen->dev_id));
 diff --git a/src/gallium/drivers/freedreno/freedreno_util.h b/src/gallium/drivers/freedreno/freedreno_util.h
@@ -327,7 +484,7 @@ index 543e4dd..cade78a 100644
 +#else
 +#define FD_DBG_TASK_ID ((pid_t)syscall(SYS_gettid))
 +#endif
-
+ 
  #define DBG(fmt, ...)                                                          \
     do {                                                                        \
        if (FD_DBG(MSGS))                                                        \
@@ -351,27 +508,26 @@ index bad823e..e3ed0fb 100644
  	return u_pipe_screen_lookup_or_create(fd, config, ro, fd_screen_create);
 +#endif
  }
-
+ 
  /**
 diff --git a/src/mesa/main/dlist.c b/src/mesa/main/dlist.c
+index d120866..cc63204 100644
 --- a/src/mesa/main/dlist.c
 +++ b/src/mesa/main/dlist.c
-@@ -5929,11 +5929,14 @@
+@@ -5929,11 +5929,14 @@ save_Attr64bit(struct gl_context *ctx, unsigned attr, unsigned size,
        if (size >= 4) ASSIGN_UINT64_TO_NODES(n, 8, w);
     }
-
+ 
 +   /* Allocation failure must not make the current-value copy dereference
 +    * the missing display-list node. Match the 32-bit path: supplied values
 +    * still update current state and the optional immediate execution. */
 +   uint64_t v[] = {x, y, z, w};
     ctx->ListState.ActiveAttribSize[index] = size;
 -   memcpy(ctx->ListState.CurrentAttrib[index], &n[2], size * sizeof(uint64_t));
--
--   if (ctx->ExecuteFlag) {
--      uint64_t v[] = {x, y, z, w};
 +   memcpy(ctx->ListState.CurrentAttrib[index], v, size * sizeof(uint64_t));
-+
-+   if (ctx->ExecuteFlag) {
+ 
+    if (ctx->ExecuteFlag) {
+-      uint64_t v[] = {x, y, z, w};
        if (type == GL_DOUBLE) {
           if (size == 4)
              CALL_VertexAttribL4dv(ctx->Dispatch.Exec, (attr, (GLdouble*)v));
@@ -399,3 +555,81 @@ index 88b3029..46af5fb 100644
  #define unreachable(str)    \
  do {                        \
     assert(!"" str);         \
+diff --git a/src/mesa/state_tracker/st_cb_eglimage.c b/src/mesa/state_tracker/st_cb_eglimage.c
+index 0000000..1111111 100644
+--- a/src/mesa/state_tracker/st_cb_eglimage.c
++++ b/src/mesa/state_tracker/st_cb_eglimage.c
+@@ -39,4 +39,7 @@
+ #include "st_manager.h"
+ #include "st_sampler_view.h"
+ #include "util/u_surface.h"
++#ifdef SANTONI_GFX_MESA
++#include "frontend/winsys_handle.h"
++#endif
+ 
+@@ -578,5 +581,65 @@ st_validate_egl_image(struct gl_context *ctx, GLeglImageOES image_handle)
+    struct st_context *st = st_context(ctx);
+    struct pipe_frontend_screen *fscreen = st->frontend_screen;
+ 
+    return fscreen->validate_egl_image(fscreen, (void *)image_handle);
+ }
++
++#ifdef SANTONI_GFX_MESA
++bool
++santoni_st_bind_shared_texture_2d(struct st_context *st, unsigned tex_id,
++                                  uint32_t gem_name, uint32_t width,
++                                  uint32_t height, uint32_t stride,
++                                  enum pipe_format format);
++
++bool
++santoni_st_bind_shared_texture_2d(struct st_context *st, unsigned tex_id,
++                                  uint32_t gem_name, uint32_t width,
++                                  uint32_t height, uint32_t stride,
++                                  enum pipe_format format)
++{
++   if (!st || !st->ctx || !st->screen || !tex_id || !gem_name ||
++       !width || !height || !stride)
++      return false;
++
++   struct gl_texture_object *texObj = _mesa_lookup_texture(st->ctx, tex_id);
++   if (!texObj || texObj->Target != GL_TEXTURE_2D)
++      return false;
++
++   struct gl_texture_image *texImage =
++      _mesa_get_tex_image(st->ctx, texObj, GL_TEXTURE_2D, 0);
++   if (!texImage)
++      return false;
++
++   struct pipe_resource templ = {0};
++   templ.target = PIPE_TEXTURE_2D;
++   templ.format = format;
++   templ.width0 = width;
++   templ.height0 = height;
++   templ.depth0 = 1;
++   templ.array_size = 1;
++   templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
++   templ.usage = PIPE_USAGE_DEFAULT;
++
++   struct winsys_handle whandle = {0};
++   whandle.type = WINSYS_HANDLE_TYPE_SHARED;
++   whandle.handle = gem_name;
++   whandle.stride = stride;
++   whandle.offset = 0;
++   whandle.modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++
++   struct pipe_resource *res =
++      st->screen->resource_from_handle(st->screen, &templ, &whandle, 0);
++   if (!res)
++      return false;
++
++   struct st_egl_image stimg = {0};
++   stimg.texture = res;
++   stimg.format = format;
++   stimg.level = 0;
++   stimg.layer = 0;
++
++   st_bind_egl_image(st->ctx, texObj, texImage, &stimg, false, true);
++   pipe_resource_reference(&res, NULL);
++   return true;
++}
++#endif

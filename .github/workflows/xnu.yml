@@ -57,7 +57,7 @@ jobs:
     if: ${{ inputs.userspace_only != 'true' && inputs.userspace_only != 'mesa' && inputs.userspace_only != 'gles' && inputs.userspace_only != 'capture' }}
     # Xcode 16.0's explicit older iig target preserves the XNU 8796 IORPC ABI.
     # macos-14 is unavailable and retiring; pin the tested toolchain.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -69,14 +69,7 @@ jobs:
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
-          brew install llvm
-          LLVM_PREFIX=$(brew --prefix llvm)
-          mkdir host-llvm-bin
-          for TOOL in llvm-objdump llvm-nm llvm-mc; do
-            ln -s "$LLVM_PREFIX/bin/$TOOL" "host-llvm-bin/$TOOL"
-          done
-          echo "$GITHUB_WORKSPACE/host-llvm-bin" >> "$GITHUB_PATH"
-          "$LLVM_PREFIX/bin/llvm-objdump" --version
+          xcrun clang --version
 
       - name: Fetch the pinned Mesa host-test dependency
         run: |
@@ -88,6 +81,25 @@ jobs:
         run: |
           # Validate unified-diff integrity of every Santoni + UGG XNU patch.
           python3 tools/check_patch.py xnu/patches/*.patch
+
+      - name: Build UggAudio.driver CoreAudio HAL plug-in
+        if: hashFiles('tools/ugg-audio/UggAudio.c') != ''
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC_IOS=$(xcrun --sdk iphoneos --find clang)
+          BUNDLE=ugg-audio-driver/UggAudio.driver
+          rm -rf ugg-audio-driver
+          mkdir -p "$BUNDLE"
+          cp tools/ugg-audio/Info.plist "$BUNDLE/Info.plist"
+          "$CC_IOS" -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot "$SDK" \
+            -O2 -Wall -Wextra -Werror -fstack-protector-strong \
+            -bundle tools/ugg-audio/UggAudio.c -framework CoreFoundation \
+            -o "$BUNDLE/UggAudio"
+          codesign -f -s - "$BUNDLE"
+          codesign --verify --strict "$BUNDLE"
+          (cd ugg-audio-driver && shasum -a 256 UggAudio.driver/UggAudio UggAudio.driver/Info.plist > SHA256SUMS && cat SHA256SUMS)
+          file "$BUNDLE/UggAudio"
 
       - name: Fetch build script
         run: |
@@ -109,7 +121,22 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for pkg in jq gum bash cmake ninja ccache; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install --force-bottle "$pkg" || true
+            fi
+          done
+          # Ensure ccache exists (official universal macOS release binary) if no Intel bottle is published
+          if ! command -v ccache >/dev/null 2>&1; then
+            curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz | tar -xz -C /tmp && \
+              sudo install -m 0755 /tmp/ccache-4.10.2-darwin/ccache /usr/local/bin/ccache || true
+          fi
+          # Ensure gum exists even if no Intel bottle is published (dxb/build.sh uses gum only for log styling)
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) printf "%%s " "$a" ;; esac; done; printf "\\n"\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh only checks that xcodes exists; select preinstalled Xcode explicitly.
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
@@ -126,7 +153,11 @@ jobs:
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            if command -v ccache >/dev/null 2>&1; then
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            else
+              printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            fi
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
@@ -146,9 +177,9 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
           set -o pipefail
-          ccache -z
+          command -v ccache >/dev/null 2>&1 && ccache -z || true
           bash build.sh 2>&1 | tee ../build.log
-          ccache -s
+          command -v ccache >/dev/null 2>&1 && ccache -s || true
 
       - name: Fail if any Santoni bring-up patch was skipped
         if: always()
@@ -250,6 +281,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload UggAudio.driver to GitHub
+        uses: actions/upload-artifact@v4
+        if: success() && hashFiles('ugg-audio-driver/UggAudio.driver/UggAudio') != ''
+        continue-on-error: true
+        with:
+          name: ugg-audio-driver
+          path: ugg-audio-driver/
+          if-no-files-found: error
+          retention-days: 7
+
       # outcome retains the original failure despite continue-on-error. Each
       # fallback is independent, including after another fallback has failed.
       # Build/test/patch failures are never ignored; failure of both upload
@@ -277,7 +318,7 @@ jobs:
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

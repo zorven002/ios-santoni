@@ -22,6 +22,10 @@ bool sgfx_gles_current(struct sgfx_gles_context *c) {current=c;return true;}
 void sgfx_gles_destroy(struct sgfx_gles_context *c) {assert(c==&gles);destroys++;}
 bool sgfx_gles_status(const struct sgfx_gles_context *c,uint32_t *s,uint32_t *d)
 {assert(c==&gles);*s=sequence;*d=sequence-(test==6 && reads?1:0);return true;}
+bool sgfx_gles_bind_iosurface_target(struct sgfx_gles_context *c,unsigned tex,uint32_t sid,uint32_t w,uint32_t h,uint32_t stride)
+{(void)c;(void)tex;(void)sid;(void)w;(void)h;(void)stride;return true;}
+bool sgfx_gles_flush_async(struct sgfx_gles_context *c,uint32_t sid,uint32_t *seq)
+{(void)c;(void)sid;if(seq)*seq=sequence;return true;}
 GLenum GL_APIENTRY glGetError(void) {GLenum old=error;error=0;return old;}
 void GL_APIENTRY glGetIntegerv(GLenum name,GLint *out)
 {

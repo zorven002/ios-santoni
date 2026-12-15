@@ -13,5 +13,6 @@ size_t IOSurfaceGetBytesPerElement(IOSurfaceRef);
 size_t IOSurfaceGetPlaneCount(IOSurfaceRef);
 size_t IOSurfaceGetAllocSize(IOSurfaceRef);
 uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
+uint32_t IOSurfaceGetID(IOSurfaceRef);
 void *IOSurfaceGetBaseAddress(IOSurfaceRef);
 #endif

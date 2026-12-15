@@ -20,10 +20,11 @@ struct sgfx_ui_surface {
     size_t allocation_bytes,offset;
     uint32_t width,height,stride,format;
     bool flip_y;
-    bool alpha_first; /* wrapped client surface (format==0) in A,B,G,R byte order */
+    bool alpha_first; /* legacy explicit ABGR override (A,B,G,R byte order) */
     uint8_t *alpha_base;
     size_t alpha_offset,alpha_allocation_bytes;
     uint32_t alpha_stride;
+    uint32_t gl_format,gl_type; /* explicit GL format/type from texImageIOSurface, 0 if unspecified */
 };
 struct sgfx_ui_transfer_ops {
     void *context;
@@ -34,6 +35,12 @@ struct sgfx_ui_transfer_ops {
     /* readback is synchronous client memory, with pack PBO/row state reset. */
     bool (*read_rgba)(void *,uint32_t,uint32_t,uint8_t *);
     bool (*fence_status)(void *,uint32_t *,uint32_t *);
+    /* Optional zero-copy direct BGRA/RGBA upload and BGRA readback fast paths.
+     * Return 1 on success, 0 to fall back to staging path, -1 on GL error. */
+    int (*upload_direct)(void *,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *);
+    int (*read_bgra)(void *,uint32_t,uint32_t,uint32_t,uint8_t *);
+    /* Optional wait for any in-flight async GPU batch before CPU upload/check. */
+    bool (*wait_idle)(void *);
 };
 /* Apple BGR10_XR maps 8-bit SDR v to the exact XR code 384 + 2*v. */
 static inline uint8_t sgfx_ui_xr10_to_u8(uint32_t value)
@@ -91,4 +98,5 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *,const struct sgfx_ui_sur
 /* Destination bytes change only after finish, readback and the post-readback
  * fence agree. Successful completion is a transfer result, not hardware proof. */
 bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *,const struct sgfx_ui_surface *,uint32_t *);
+void sgfx_ui_commit_prof(uint64_t *finish_us,uint64_t *readback_us,uint32_t *commits);
 #endif

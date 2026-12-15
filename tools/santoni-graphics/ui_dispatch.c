@@ -85,23 +85,52 @@ void sgfx_ui_Flush(void *context)
 {
     static unsigned fl_seen;
     if(++fl_seen<=6) {fprintf(stderr,"UGG EAGL: Flush #%u\n",fl_seen);(void)fflush(stderr);}
-    if(sgfx_ui_bind(context))sgfx_ui_context_flush(context);
+    if(sgfx_ui_bind(context)) {
+        struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+        if(m)m->last_dirty_tex=0;
+        sgfx_ui_context_flush(context);
+    }
 }
 void sgfx_ui_Finish(void *context) {sgfx_ui_Flush(context);}
 void sgfx_ui_FinishObjectAPPLE(void *context,GLenum object,GLint name)
 {(void)object;(void)name;sgfx_ui_Flush(context);}
 GLboolean sgfx_ui_TestObjectAPPLE(void *context,GLenum object,GLuint name)
-{(void)object;(void)name;return sgfx_ui_bind(context) && sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;}
+{
+    (void)object;(void)name;
+    if(!sgfx_ui_bind(context))return GL_FALSE;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m)m->last_dirty_tex=0;
+    return sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;
+}
 void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
 {
     sgfx_ui_trace_slot(5,"glBindTexture");
     if(!sgfx_ui_bind(context))return;
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    bool first_rect=false;
     if(target==GL_TEXTURE_2D || target==GL_TEXTURE_RECTANGLE) {
         int u=unit(context);if(!m || u<0)return;
-        (target==GL_TEXTURE_RECTANGLE?m->texture_rect:m->texture_2d)[u]=name;target=GL_TEXTURE_2D;
+        uint64_t bit=1ull<<(unsigned)u;
+        if(target==GL_TEXTURE_RECTANGLE) {
+            m->texture_rect[u]=name;
+            if(name)m->rect_units_mask|=bit; else m->rect_units_mask&=~bit;
+            if(name && name<4096u && !(m->rect_init[name>>6]&(1ull<<(name&63u)))) {
+                m->rect_init[name>>6]|=1ull<<(name&63u);
+                first_rect=true;
+            }
+        } else {
+            m->texture_2d[u]=name;
+            if(name)m->tex_units_mask|=bit; else m->tex_units_mask&=~bit;
+        }
+        target=GL_TEXTURE_2D;
     }
     glBindTexture(target,name);
+    if(first_rect) {
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    }
 }
 void sgfx_ui_DeleteTextures(void *context,GLsizei count,const GLuint *names)
 {
@@ -110,12 +139,65 @@ void sgfx_ui_DeleteTextures(void *context,GLsizei count,const GLuint *names)
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return;
     for(GLsizei i=0;i<count;i++) {
         if(!sgfx_ui_context_forget(context,names[i]))return;
+        if(names[i] && names[i]<4096u)m->rect_init[names[i]>>6]&=~(1ull<<(names[i]&63u));
+        if(m->last_dirty_tex==names[i])m->last_dirty_tex=0;
+        for(unsigned k=0;k<64u;k++)
+            if(m->fbo_map[k].fbo && m->fbo_map[k].is_tex && m->fbo_map[k].color_tex==names[i]) {
+                m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
+            }
         for(unsigned u=0;u<SGFX_UI_UNITS;u++) {
-            if(m->texture_2d[u]==names[i])m->texture_2d[u]=0;
-            if(m->texture_rect[u]==names[i])m->texture_rect[u]=0;
+            uint64_t bit=1ull<<u;
+            if(m->texture_2d[u]==names[i]) {m->texture_2d[u]=0;m->tex_units_mask&=~bit;}
+            if(m->texture_rect[u]==names[i]) {m->texture_rect[u]=0;m->rect_units_mask&=~bit;}
         }
     }
     glDeleteTextures(count,names);
+}
+struct tex_fmt_seen {unsigned op;GLint oi,ni;GLenum of,ot,nf,nt;};
+static void log_tex_fmt(unsigned op,GLenum tgt,GLint oi,GLenum of,GLenum ot,
+    GLint ni,GLenum nf,GLenum nt,GLsizei w,GLsizei h)
+{
+    static struct tex_fmt_seen seen[24];
+    static unsigned count;
+    for(unsigned i=0;i<count;i++) {
+        if(seen[i].op==op && seen[i].oi==oi && seen[i].of==of && seen[i].ot==ot)return;
+    }
+    if(count<24u) {
+        seen[count++]=(struct tex_fmt_seen){op,oi,ni,of,ot,nf,nt};
+        fprintf(stderr,"UGG GL TEXFMT #%u op=%u tgt=0x%x int=0x%x->0x%x fmt=0x%x->0x%x type=0x%x->0x%x %dx%d\n",
+            count,op,(unsigned)tgt,(unsigned)oi,(unsigned)ni,(unsigned)of,(unsigned)nf,(unsigned)ot,(unsigned)nt,(int)w,(int)h);
+        (void)fflush(stderr);
+    }
+}
+static void normalize_tex_fmt(void *context,bool storage,GLint *internal,GLenum *format,GLenum *type)
+{
+    unsigned api=sgfx_ui_context_api(context);
+    if(type) {
+        if(*type==0x8367u) *type=GL_UNSIGNED_BYTE;
+        else if(api>=3u && *type==0x8d61u) *type=0x140bu;
+        else if(api<3u && *type==0x140bu) *type=0x8d61u;
+    }
+    if(format && *format==0x93a1u) *format=GL_BGRA;
+    if(!internal)return;
+    if(storage) {
+        if(*internal==GL_BGRA) *internal=0x93a1;
+        else if(*internal==GL_RGBA) *internal=GL_RGBA8;
+        else if(*internal==GL_RGB) *internal=GL_RGB8;
+        else if(*internal==0x8c42) *internal=0x8c43;
+        return;
+    }
+    if(*internal==0x803c) *internal=GL_ALPHA;
+    else if(*internal==0x8040) *internal=GL_LUMINANCE;
+    else if(*internal==0x8045) *internal=GL_LUMINANCE_ALPHA;
+    else if(*internal==0x8c40) *internal=GL_RGB;
+    else if(*internal==0x93a1) *internal=(format && *format==GL_BGRA)?GL_BGRA:GL_RGBA8;
+    if(format && *format==GL_BGRA) {
+        if(*internal==GL_RGBA || *internal==GL_RGBA8 || *internal==0x8c42 || *internal==0x8c43)
+            *internal=GL_BGRA;
+    } else if(api<3u) {
+        if(*internal==GL_RGBA8 || *internal==0x8c42 || *internal==0x8c43) *internal=GL_RGBA;
+        else if(*internal==GL_RGB8) *internal=GL_RGB;
+    }
 }
 void sgfx_ui_TexImage2D(void *context,GLenum target,GLint level,GLint internal,
     GLsizei width,GLsizei height,GLint border,GLenum format,GLenum type,const void *pixels)
@@ -123,17 +205,80 @@ void sgfx_ui_TexImage2D(void *context,GLenum target,GLint level,GLint internal,
     if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
     GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
     if((target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture)))return;
-    if(format==GL_BGRA && (internal==GL_RGBA || internal==GL_RGBA8))internal=GL_BGRA;
+    GLint oi=internal;GLenum of=format,ot=type;
+    normalize_tex_fmt(context,false,&internal,&format,&type);
+    log_tex_fmt(1u,target,oi,of,ot,internal,format,type,width,height);
     glTexImage2D(target,level,internal,width,height,border,format,type,pixels);
 }
 void sgfx_ui_TexSubImage2D(void *context,GLenum target,GLint level,GLint x,GLint y,
     GLsizei width,GLsizei height,GLenum format,GLenum type,const void *pixels)
 {
+    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
+    GLenum of=format,ot=type;
+    normalize_tex_fmt(context,false,NULL,&format,&type);
+    log_tex_fmt(2u,target,0,of,ot,0,format,type,width,height);
+    glTexSubImage2D(target,level,x,y,width,height,format,type,pixels);
+}
+void sgfx_ui_TexStorage2D(void *context,GLenum target,GLsizei levels,GLenum internalformat,GLsizei width,GLsizei height)
+{
+    sgfx_ui_trace_slot(1031,"glTexStorage2D");
+    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
+    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+    if((target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture)))return;
+    GLint ni=(GLint)internalformat;
+    normalize_tex_fmt(context,true,&ni,NULL,NULL);
+    log_tex_fmt(3u,target,(GLint)internalformat,0u,0u,ni,0u,0u,width,height);
+    glTexStorage2D(target,levels,(GLenum)ni,width,height);
+}
+void sgfx_ui_CompressedTexImage2D(void *context,GLenum target,GLint level,GLenum internalformat,
+    GLsizei width,GLsizei height,GLint border,GLsizei imageSize,const void *data)
+{
+    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
+    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+    if(target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture))return;
+    glCompressedTexImage2D(target,level,internalformat,width,height,border,imageSize,data);
+}
+void sgfx_ui_CompressedTexSubImage2D(void *context,GLenum target,GLint level,GLint xoffset,GLint yoffset,
+    GLsizei width,GLsizei height,GLenum format,GLsizei imageSize,const void *data)
+{
     if(!sgfx_ui_bind(context))return;
-    glTexSubImage2D(sgfx_ui_target(context,target),level,x,y,width,height,format,type,pixels);
+    glCompressedTexSubImage2D(sgfx_ui_target(context,target),level,xoffset,yoffset,width,height,format,imageSize,data);
+}
+void sgfx_ui_CopyTexImage2D(void *context,GLenum target,GLint level,GLenum internalformat,
+    GLint x,GLint y,GLsizei width,GLsizei height,GLint border)
+{
+    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
+    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+    if(target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture))return;
+    GLint ni=(GLint)internalformat;
+    normalize_tex_fmt(context,false,&ni,NULL,NULL);
+    glCopyTexImage2D(target,level,(GLenum)ni,x,y,width,height,border);
+}
+void sgfx_ui_CopyTexSubImage2D(void *context,GLenum target,GLint level,GLint xoffset,GLint yoffset,
+    GLint x,GLint y,GLsizei width,GLsizei height)
+{
+    if(!sgfx_ui_bind(context))return;
+    glCopyTexSubImage2D(sgfx_ui_target(context,target),level,xoffset,yoffset,x,y,width,height);
+}
+void sgfx_ui_GenerateMipmapEXT(void *context,GLenum target)
+{
+    if(!sgfx_ui_bind(context))return;
+    glGenerateMipmap(sgfx_ui_target(context,target));
 }
 void sgfx_ui_TexParameteri(void *context,GLenum target,GLenum pname,GLint value)
 {if(sgfx_ui_bind(context))glTexParameteri(sgfx_ui_target(context,target),pname,value);}
+void sgfx_ui_TexParameterf(void *context,GLenum target,GLenum pname,GLfloat value)
+{if(sgfx_ui_bind(context))glTexParameterf(sgfx_ui_target(context,target),pname,value);}
+void sgfx_ui_TexParameterfv(void *context,GLenum target,GLenum pname,const GLfloat *values)
+{if(sgfx_ui_bind(context))glTexParameterfv(sgfx_ui_target(context,target),pname,values);}
+void sgfx_ui_TexParameteriv(void *context,GLenum target,GLenum pname,const GLint *values)
+{if(sgfx_ui_bind(context))glTexParameteriv(sgfx_ui_target(context,target),pname,values);}
+void sgfx_ui_GetTexParameterfv(void *context,GLenum target,GLenum pname,GLfloat *values)
+{if(sgfx_ui_bind(context))glGetTexParameterfv(sgfx_ui_target(context,target),pname,values);}
+void sgfx_ui_GetTexParameteriv(void *context,GLenum target,GLenum pname,GLint *values)
+{if(sgfx_ui_bind(context))glGetTexParameteriv(sgfx_ui_target(context,target),pname,values);}
+void sgfx_ui_GetTexLevelParameteriv(void *context,GLenum target,GLint level,GLenum pname,GLint *values)
+{if(sgfx_ui_bind(context))glGetTexLevelParameteriv(sgfx_ui_target(context,target),level,pname,values);}
 void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachment,GLenum textarget,GLuint texture,GLint level)
 {
     sgfx_ui_trace_slot(677,"glFramebufferTexture2DEXT");
@@ -145,14 +290,45 @@ void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachme
     }
     if(textarget==GL_TEXTURE_RECTANGLE)textarget=GL_TEXTURE_2D;
     glFramebufferTexture2D(target,attachment,textarget,texture,level);
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u) && attachment==GL_COLOR_ATTACHMENT0 && m->fbo_tracked && m->bound_fbo) {
+        m->last_dirty_tex=0;
+        unsigned slot=64u;
+        for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==m->bound_fbo) {slot=k;break;}
+        if(slot==64u)for(unsigned k=0;k<64u;k++)if(!m->fbo_map[k].fbo) {slot=k;break;}
+        if(slot<64u) {
+            m->fbo_map[slot].fbo=m->bound_fbo;
+            m->fbo_map[slot].color_tex=texture;
+            m->fbo_map[slot].is_tex=(texture!=0);
+        }
+    }
 }
 void sgfx_ui_BindFramebufferEXT(void *context,GLenum target,GLuint name)
 {
     sgfx_ui_trace_slot(672,"glBindFramebufferEXT");
-    if(sgfx_ui_bind(context))glBindFramebuffer(target,name);
+    if(!sgfx_ui_bind(context))return;
+    glBindFramebuffer(target,name);
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u)) {
+        if(!m->fbo_tracked || m->bound_fbo!=name)m->last_dirty_tex=0;
+        m->bound_fbo=name;
+        m->fbo_tracked=true;
+    }
 }
 void sgfx_ui_DeleteFramebuffersEXT(void *context,GLsizei count,const GLuint *names)
-{if(sgfx_ui_bind(context))glDeleteFramebuffers(count,names);}
+{
+    if(!sgfx_ui_bind(context))return;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && count>0 && names) {
+        for(GLsizei i=0;i<count;i++) {
+            if(m->bound_fbo==names[i]) {m->bound_fbo=0;m->last_dirty_tex=0;}
+            for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==names[i]) {
+                m->fbo_map[k].fbo=0;m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
+            }
+        }
+    }
+    glDeleteFramebuffers(count,names);
+}
 void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,const GLcharARB **text,const GLint *length)
 {
     sgfx_ui_trace_slot(595,"glShaderSourceARB");
@@ -242,71 +418,154 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
     if(n_rect>0) {
         programs[index].scale=programs[index].scales[0];
         programs[index].sampler=programs[index].samplers[0];
+        if(m->group)__atomic_store_n(&m->group->any_rect_program,true,__ATOMIC_RELEASE);
+        else m->any_rect_program=true;
     }
+    if(m->group) {
+        if(!__atomic_add_fetch(&m->group->meta_gen,1u,__ATOMIC_RELEASE))
+            __atomic_store_n(&m->group->meta_gen,1u,__ATOMIC_RELEASE);
+    } else if(!++m->meta_gen)m->meta_gen=1u;
+    m->last_prog_gen=0;
     sgfx_ui_mesa_meta_unlock(m);
 }
 static bool before_draw(void *context)
 {
     if(!sgfx_ui_bind(context))return false;
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return false;
-    GLint program=0,active=0;
-    glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
-    sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
-    unsigned rect_count=0;GLint scales[SGFX_UI_RECT_SAMPLERS],samplers[SGFX_UI_RECT_SAMPLERS];
-    for(unsigned i=0;i<SGFX_UI_SHADERS;i++) {
-        if(program>0 && programs[i].name==(uint32_t)program) {
-            rect_count=programs[i].rect_count;
-            if(!rect_count && programs[i].scale>=0) {
-                rect_count=1;scales[0]=programs[i].scale;samplers[0]=programs[i].sampler;
-            } else {
-                for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
-                    scales[k]=programs[i].scales[k];samplers[k]=programs[i].samplers[k];
-                }
+    bool has_rect=m->group?__atomic_load_n(&m->group->any_rect_program,__ATOMIC_ACQUIRE):m->any_rect_program;
+    if(!has_rect && !m->rect_units_mask) {
+        uint64_t mask=m->tex_units_mask;
+        while(mask) {
+            unsigned u=(unsigned)__builtin_ctzll(mask);
+            mask&=mask-1ull;
+            uint32_t tex=m->texture_2d[u];
+            if(tex) {
+                if(tex==m->last_dirty_tex)m->last_dirty_tex=0;
+                if(!sgfx_ui_context_refresh(context,tex))return false;
             }
-            break;
+        }
+        return true;
+    }
+    GLint program=0;
+    glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+    unsigned rect_count=0;GLint scales[SGFX_UI_RECT_SAMPLERS],samplers[SGFX_UI_RECT_SAMPLERS];
+    uint32_t cur_gen=m->group?__atomic_load_n(&m->group->meta_gen,__ATOMIC_ACQUIRE):m->meta_gen;
+    if(program>0 && (uint32_t)program==m->last_prog_name && cur_gen!=0u && m->last_prog_gen==cur_gen) {
+        rect_count=m->last_prog_rect_count;
+        for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+            scales[k]=m->last_prog_scales[k];samplers[k]=m->last_prog_samplers[k];
+        }
+    } else if(program>0) {
+        sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
+        cur_gen=m->group?m->group->meta_gen:m->meta_gen;
+        for(unsigned i=0;i<SGFX_UI_SHADERS;i++) {
+            if(programs[i].name==(uint32_t)program) {
+                rect_count=programs[i].rect_count;
+                if(!rect_count && programs[i].scale>=0) {
+                    rect_count=1;scales[0]=programs[i].scale;samplers[0]=programs[i].sampler;
+                } else {
+                    for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+                        scales[k]=programs[i].scales[k];samplers[k]=programs[i].samplers[k];
+                    }
+                }
+                break;
+            }
+        }
+        sgfx_ui_mesa_meta_unlock(m);
+        if(cur_gen!=0u) {
+            m->last_prog_name=(uint32_t)program;
+            m->last_prog_gen=cur_gen;
+            m->last_prog_rect_count=rect_count;
+            for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+                m->last_prog_scales[k]=scales[k];m->last_prog_samplers[k]=samplers[k];
+            }
+        } else {
+            m->last_prog_name=0;
+            m->last_prog_gen=0;
         }
     }
-    sgfx_ui_mesa_meta_unlock(m);
+    if(!rect_count && !m->rect_units_mask) {
+        uint64_t mask=m->tex_units_mask;
+        while(mask) {
+            unsigned u=(unsigned)__builtin_ctzll(mask);
+            mask&=mask-1ull;
+            uint32_t tex=m->texture_2d[u];
+            if(tex) {
+                if(tex==m->last_dirty_tex)m->last_dirty_tex=0;
+                if(!sgfx_ui_context_refresh(context,tex))return false;
+            }
+        }
+        return true;
+    }
+    GLint active=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
     GLint rect_units[SGFX_UI_RECT_SAMPLERS];
+    uint64_t rect_unit_mask=0;
     for(unsigned k=0;k<rect_count;k++) {
         rect_units[k]=-1;
         if(scales[k]<0)continue;
         if(samplers[k]<0) {sgfx_ui_unsupported(context,65);return false;}
         glGetUniformiv((GLuint)program,samplers[k],&rect_units[k]);
         if(rect_units[k]<0 || (unsigned)rect_units[k]>=SGFX_UI_UNITS) {sgfx_ui_unsupported(context,65);return false;}
+        rect_unit_mask|=1ull<<(unsigned)rect_units[k];
     }
-    for(unsigned u=0;u<SGFX_UI_UNITS;u++) {
-        if((m->texture_2d[u] && !sgfx_ui_context_refresh(context,m->texture_2d[u])) ||
-            (m->texture_rect[u] && !sgfx_ui_context_refresh(context,m->texture_rect[u]))) {
-            glActiveTexture((GLenum)active);return false;
+    uint64_t umask=m->tex_units_mask|m->rect_units_mask|rect_unit_mask;
+    bool changed_active=false;
+    while(umask) {
+        unsigned u=(unsigned)__builtin_ctzll(umask);
+        umask&=umask-1ull;
+        if(m->texture_2d[u]) {
+            if(m->texture_2d[u]==m->last_dirty_tex)m->last_dirty_tex=0;
+            if(!sgfx_ui_context_refresh(context,m->texture_2d[u])) {
+                if(changed_active)glActiveTexture((GLenum)active);
+                return false;
+            }
+        }
+        if(m->texture_rect[u]) {
+            if(m->texture_rect[u]==m->last_dirty_tex)m->last_dirty_tex=0;
+            if(!sgfx_ui_context_refresh(context,m->texture_rect[u])) {
+                if(changed_active)glActiveTexture((GLenum)active);
+                return false;
+            }
         }
         GLint matched_scale=-1;
         for(unsigned k=0;k<rect_count;k++)if(rect_units[k]==(GLint)u && scales[k]>=0) {matched_scale=scales[k];break;}
-        if(m->texture_2d[u] || m->texture_rect[u] || matched_scale>=0) {
-            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,matched_scale>=0?m->texture_rect[u]:m->texture_2d[u]);
-            for(unsigned k=0;k<rect_count;k++) {
-                if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
-                GLint width=0,height=0;
+        uint32_t bound_tex=(matched_scale>=0 && m->texture_rect[u])?m->texture_rect[u]:m->texture_2d[u];
+        glActiveTexture(GL_TEXTURE0+u);changed_active=true;
+        glBindTexture(GL_TEXTURE_2D,bound_tex);
+        for(unsigned k=0;k<rect_count;k++) {
+            if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
+            GLint width=0,height=0;
+            if(bound_tex) {
                 glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
                 glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
-                if(width<=0 || height<=0) {
-                    static unsigned dim_fail;
-                    if(++dim_fail<=6) {
-                        fprintf(stderr,"UGG EAGL: before_draw dim_fail prog=%d k=%u u=%u tex=%u w=%d h=%d\n",
-                            (int)program,k,u,m->texture_rect[u],(int)width,(int)height);
-                        (void)fflush(stderr);
-                    }
-                    glActiveTexture((GLenum)active);sgfx_ui_unsupported(context,65);return false;
-                }
-                glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
             }
+            if(width<=0 || height<=0) {
+                glUniform2f(scales[k],1.0f,1.0f);
+                continue;
+            }
+            glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
         }
     }
-    glActiveTexture((GLenum)active);
+    if(changed_active)glActiveTexture((GLenum)active);
     return true;
 }
 static void after_draw(void *context)
 {
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && m->fbo_tracked) {
+        uint32_t fbo=m->bound_fbo;
+        if(!fbo)return;
+        for(unsigned k=0;k<64u;k++) {
+            if(m->fbo_map[k].fbo==fbo) {
+                if(!m->fbo_map[k].is_tex || !m->fbo_map[k].color_tex)return;
+                uint32_t tex=m->fbo_map[k].color_tex;
+                if(tex==m->last_dirty_tex)return;
+                if(sgfx_ui_context_dirty(context,tex))m->last_dirty_tex=tex;
+                return;
+            }
+        }
+    }
     GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
     if(fbo) {
         glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);
@@ -341,6 +600,27 @@ void sgfx_ui_ClearBufferfi(void *context,GLenum buffer,GLint draw,GLfloat depth,
 {if(sgfx_ui_bind(context)) {glClearBufferfi(buffer,draw,depth,stencil);after_draw(context);}}
 void sgfx_ui_DrawRangeElements(void *context,GLenum mode,GLuint start,GLuint end,GLsizei count,GLenum type,const void *indices)
 {if(before_draw(context)) {glDrawRangeElements(mode,start,end,count,type,indices);after_draw(context);}}
+void sgfx_ui_BlitFramebufferEXT(void *context,GLint srcX0,GLint srcY0,GLint srcX1,GLint srcY1,
+    GLint dstX0,GLint dstY0,GLint dstX1,GLint dstY1,GLbitfield mask,GLenum filter)
+{
+    sgfx_ui_trace_slot(755,"glBlitFramebufferEXT");
+    if(!sgfx_ui_bind(context))return;
+    if(sgfx_ui_context_api(context)>=3u) {
+        GLint rfbo=0,rtype=0,rname=0;
+        glGetIntegerv(0x8caau/*GL_READ_FRAMEBUFFER_BINDING*/,&rfbo);
+        if(rfbo) {
+            glGetFramebufferAttachmentParameteriv(0x8ca8u/*GL_READ_FRAMEBUFFER*/,GL_COLOR_ATTACHMENT0,
+                GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&rtype);
+            if(rtype==GL_TEXTURE) {
+                glGetFramebufferAttachmentParameteriv(0x8ca8u,GL_COLOR_ATTACHMENT0,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,&rname);
+                if(rname>0 && !sgfx_ui_context_refresh(context,(GLuint)rname))return;
+            }
+        }
+    }
+    glBlitFramebuffer(srcX0,srcY0,srcX1,srcY1,dstX0,dstY0,dstX1,dstY1,mask,filter);
+    after_draw(context);
+}
 const GLubyte *sgfx_ui_GetString(void *context,GLenum name)
 {
     if(!sgfx_ui_bind(context))return NULL;

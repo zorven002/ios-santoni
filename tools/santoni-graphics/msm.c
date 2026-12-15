@@ -8,8 +8,7 @@
 static struct sgfx_bo *msm_bo(struct sgfx_client *c,uint32_t handle)
 {
     if(!c || !c->initialized || c->failed || c->closed || !handle)return NULL;
-    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].handle==handle)return &c->bo[i];
-    return NULL;
+    return sgfx_lookup(c,handle);
 }
 bool sgfx_msm_render_ready(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed && c->info[2]==0x05000500u && c->info[3]==139264 && (c->info[9]&1);}
@@ -70,14 +69,22 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
     case DRM_MSM_GEM_CPU_PREP: {
         if(size!=sizeof(struct drm_msm_gem_cpu_prep))return -EINVAL;
         struct drm_msm_gem_cpu_prep *p=data;
-        if(!msm_bo(c,p->handle) || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
-        if((p->op&MSM_PREP_NOSYNC) && c->submitted!=c->completed)return -EBUSY;
+        struct sgfx_bo *b=msm_bo(c,p->handle);
+        if(!b || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
+        if(b->last_submit_seq<=c->completed) {
+            if(p->op&MSM_PREP_WRITE)b->cpu_dirty=true;
+            return 0;
+        }
+        if(p->op&MSM_PREP_NOSYNC)return -EBUSY;
+        if(p->op&MSM_PREP_WRITE)b->cpu_dirty=true;
         return sgfx_cpu_prep(c,p->handle)?0:-EIO;
     }
     case DRM_MSM_GEM_CPU_FINI: {
         if(size!=sizeof(struct drm_msm_gem_cpu_fini))return -EINVAL;
         struct drm_msm_gem_cpu_fini *p=data;
-        return msm_bo(c,p->handle)?0:-EINVAL; /* kernel submit cleans every listed BO */
+        if(!msm_bo(c,p->handle))return -EINVAL;
+        sgfx_mark_dirty(c,p->handle);
+        return 0;
     }
     case DRM_MSM_GEM_MADVISE: {
         if(size!=sizeof(struct drm_msm_gem_madvise))return -EINVAL;
@@ -98,9 +105,8 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         struct drm_msm_wait_fence *p=data;
         if(p->queueid || p->flags || !p->fence || !msm_time(&p->timeout) || p->fence>c->submitted)return -EINVAL;
         if(p->fence<=c->completed)return 0;
-        /* Submits below synchronously wait before returning. No caller can
-         * create an unbounded wait or fake a sync-file/signaled fence. */
-        return -ETIMEDOUT;
+        if(!p->timeout.tv_sec && !p->timeout.tv_nsec)return -ETIMEDOUT;
+        return sgfx_wait(c,p->fence)?0:-EIO;
     }
     case DRM_MSM_GEM_SUBMIT: {
         if(size!=sizeof(struct drm_msm_gem_submit))return -EINVAL;
@@ -113,18 +119,25 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
             (p->bos&7) || (p->cmds&7))return -EINVAL;
         const struct drm_msm_gem_submit_bo *bos=(const void *)(uintptr_t)p->bos;
         const struct drm_msm_gem_submit_cmd *cmds=(const void *)(uintptr_t)p->cmds;
-        uint32_t handles[SGPU_GRAPHICS_UAPI_HANDLES];struct sgpu_graphics_wire_ib roots[SGPU_GRAPHICS_UAPI_IBS];unsigned nr=0;
+        uint32_t handles[SGPU_GRAPHICS_UAPI_HANDLES];struct sgfx_bo *sub_bos[SGPU_GRAPHICS_UAPI_HANDLES];
+        struct sgpu_graphics_wire_ib roots[SGPU_GRAPHICS_UAPI_IBS];unsigned nr=0;
+        if(++c->msm_gen==0u) {
+            for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)c->bo[i].msm_seen=0;
+            c->msm_gen=1u;
+        }
+        uint32_t gen=c->msm_gen;
         for(unsigned i=0;i<p->nr_bos;i++) {
             struct sgfx_bo *b=msm_bo(c,bos[i].handle);
-            if(!b || !(bos[i].flags&(MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE)) || (bos[i].flags&~MSM_SUBMIT_BO_FLAGS) ||
+            if(!b || b->msm_seen==gen || !(bos[i].flags&(MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE)) || (bos[i].flags&~MSM_SUBMIT_BO_FLAGS) ||
                 ((bos[i].flags&MSM_SUBMIT_BO_WRITE) && b->flags==SGFX_READ))return -EINVAL;
+            b->msm_seen=gen;
+            sub_bos[i]=b;
             handles[i]=b->handle;
-            for(unsigned j=0;j<i;j++)if(handles[i]==handles[j])return -EINVAL;
         }
         for(unsigned i=0;i<p->nr_cmds;i++) {
             if(cmds[i].submit_idx>=p->nr_bos || cmds[i].pad || cmds[i].nr_relocs || cmds[i].relocs ||
                 !cmds[i].size || ((cmds[i].submit_offset|cmds[i].size)&3))return -EINVAL;
-            struct sgfx_bo *b=msm_bo(c,handles[cmds[i].submit_idx]);
+            struct sgfx_bo *b=sub_bos[cmds[i].submit_idx];
             if(cmds[i].submit_offset>b->bytes || cmds[i].size>b->bytes-cmds[i].submit_offset)return -EINVAL;
             if(cmds[i].type==MSM_SUBMIT_CMD_BUF)roots[nr++]=(struct sgpu_graphics_wire_ib){b->handle,cmds[i].submit_offset,cmds[i].size};
             else if(cmds[i].type!=MSM_SUBMIT_CMD_IB_TARGET_BUF)return -EOPNOTSUPP;
@@ -132,7 +145,7 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         if(!nr)return -EINVAL;
         struct sgfx_command_result result;
         uint32_t sequence=sgfx_submit_commands(c,roots,nr,handles,p->nr_bos,&result);
-        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
+        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_MEMORY?-ENOMEM:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
         p->fence=sequence;return 0;
     }
     default:return -EOPNOTSUPP;

@@ -33,8 +33,11 @@ PRIVATE_PROTOTYPES={
 SPECIAL={name:'sgfx_ui_'+name[2:] for name in (
     'glDeleteObjectARB','glGetObjectParameterivARB','glGetInfoLogARB','glGetAttachedObjectsARB',
     'glGetHandleARB','glFlush','glFinish','glFinishObjectAPPLE','glTestObjectAPPLE',
-    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glTexParameteri',
-    'glFramebufferTexture2DEXT','glBindFramebufferEXT','glShaderSourceARB','glLinkProgramARB',
+    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glTexStorage2D',
+    'glCompressedTexImage2D','glCompressedTexSubImage2D','glCopyTexImage2D','glCopyTexSubImage2D',
+    'glGenerateMipmapEXT','glTexParameteri','glTexParameterf','glTexParameterfv','glTexParameteriv',
+    'glGetTexParameterfv','glGetTexParameteriv','glGetTexLevelParameteriv',
+    'glFramebufferTexture2DEXT','glBindFramebufferEXT','glBlitFramebufferEXT','glShaderSourceARB','glLinkProgramARB',
     'glDrawArrays','glDrawElements','glDrawArraysInstanced','glDrawElementsInstanced',
     'glClear','glClearBufferiv','glClearBufferuiv','glClearBufferfv','glClearBufferfi',
     'glDrawRangeElements','glGetString','glGetError','glGetIntegerv','glDeleteFramebuffersEXT',

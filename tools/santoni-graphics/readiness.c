@@ -33,8 +33,11 @@ bool sgfx_ios_renderer_wait(void)
             if(status[0]!=SGPU_GRAPHICS_UAPI_VERSION || status[1]!=1 || status[2]>1 || status[3] || status[4])return false;
             if(status[2]==1)return true;
         }
-        const struct timespec pause={0,100000000};
-        if(nanosleep(&pause,NULL))return false;
+        struct timespec pause={0,100000000},rem={0,0};
+        while(nanosleep(&pause,&rem)) {
+            if(errno!=EINTR)return false;
+            pause=rem;
+        }
     }
     return false;
 }

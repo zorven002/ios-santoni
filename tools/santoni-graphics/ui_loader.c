@@ -105,11 +105,11 @@ __attribute__((constructor)) static void loader_initialize(void)
     (void)write(STDERR_FILENO,entry,sizeof(entry)-1);
     errno=saved_errno;
     const char *prog=getprogname();
-    if(prog && strcmp(prog,"SpringBoard")==0) {
-        ugg_ci_on_cpu();
-        objc_addLoadImageFunc(ugg_ci_image_loaded);
+    if(prog && strcmp(prog,"backboardd")==0) {
+        (void)sgfx_ui_loader_start();
         return;
     }
-    (void)sgfx_ui_loader_start();
+    ugg_ci_on_cpu();
+    objc_addLoadImageFunc(ugg_ci_image_loaded);
 }
 #endif

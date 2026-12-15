@@ -12,7 +12,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-@@ -1895,7 +1899,133 @@
+@@ -1895,7 +1899,162 @@
  	    se.part, (unsigned long long)se.first_block,
  	    (unsigned long long)(se.nblocks * SDHCI_BLOCK >> 20),
  	    se.writable ? "writable (emmcrw=1)" : "read-only");
@@ -45,9 +45,14 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +static char santoni_log_ring[SANTONI_LOG_SIZE];
 +static _Atomic uint64_t santoni_log_total;
 +static int santoni_log_chan;
++static LCK_MTX_DECLARE(santoni_log_lock, &santoni_sdhci_grp);
++static _Atomic bool santoni_log_enabled;
++static uint64_t santoni_log_flushed;
++static uint64_t santoni_log_seq;
 +
 +/* Called for all console output from any context: never blocks */
 +void santoni_log_append(const char *c, int size);
++void santoni_log_flush_now(void);
 +
 +void
 +santoni_log_append(const char *c, int size)
@@ -72,11 +77,71 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +} __attribute__((packed));
 +
 +static void
++santoni_log_commit_once(void)
++{
++	static uint8_t bounce[SDHCI_BLOCK];
++	uint64_t base = se.sys_first_block;
++
++	lck_mtx_lock(&santoni_log_lock);
++	if (!os_atomic_load(&santoni_log_enabled, relaxed)) {
++		lck_mtx_unlock(&santoni_log_lock);
++		return;
++	}
++	uint64_t total = os_atomic_load(&santoni_log_total, relaxed);
++	if (total == santoni_log_flushed) {
++		lck_mtx_unlock(&santoni_log_lock);
++		return;
++	}
++	uint64_t pos = total - santoni_log_flushed >= SANTONI_LOG_SIZE ?
++	    total - SANTONI_LOG_SIZE : santoni_log_flushed;
++	int error = 0;
++
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SANTONI_LOG_SIZE);
++		uint32_t blk = off / SDHCI_BLOCK;
++		uint64_t need = ((uint64_t)(off % SDHCI_BLOCK) +
++		    (total - pos) + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need,
++		    (uint64_t)(SANTONI_LOG_SIZE / SDHCI_BLOCK - blk)),
++		    (uint64_t)(BOUNCE_SIZE / SDHCI_BLOCK));
++
++		error = santoni_sdhci_write_log_blocks(base + 1 + blk,
++		    n, santoni_log_ring + (uint64_t)blk * SDHCI_BLOCK);
++		pos += (uint64_t)(blk + n) * SDHCI_BLOCK - off;
++	}
++	if (!error) {
++		struct santoni_log_header h = {
++			.magic = "SANTONILOG1",
++			.version = 1,
++			.size = SANTONI_LOG_SIZE,
++			.total = total,
++			.seq = ++santoni_log_seq,
++		};
++
++		bzero(bounce, SDHCI_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = santoni_sdhci_write_log_blocks(base, 1, bounce);
++	}
++	if (error) {
++		printf("SANTONI LOG: write failed (%d), stopping "
++		    "flusher\n", error);
++		os_atomic_store(&santoni_log_enabled, false, relaxed);
++	} else {
++		santoni_log_flushed = total;
++	}
++	lck_mtx_unlock(&santoni_log_lock);
++}
++
++void
++santoni_log_flush_now(void)
++{
++	santoni_log_commit_once();
++}
++
++static void
 +santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	uint64_t base = se.sys_first_block;
-+	uint64_t flushed = 0, seq = 0;
-+	uint8_t bounce[SDHCI_BLOCK];
 +
 +	printf("SANTONI LOG: console log flusher active on SYSTEM partition "
 +	    "(block 0x%llx..0x%llx, %u KiB)\n",
@@ -85,47 +150,10 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	    (SANTONI_LOG_BLOCKS * SDHCI_BLOCK) >> 10);
 +	for (;;) {
 +		(void)tsleep(&santoni_log_chan, PZERO, "santonilog", hz);
-+
-+		uint64_t total = os_atomic_load(&santoni_log_total, relaxed);
-+		if (total == flushed) {
-+			continue;
-+		}
-+		uint64_t pos = total - flushed >= SANTONI_LOG_SIZE ?
-+		    total - SANTONI_LOG_SIZE : flushed;
-+		int error = 0;
-+
-+		while (pos < total && !error) {
-+			uint32_t off = (uint32_t)(pos % SANTONI_LOG_SIZE);
-+			uint32_t blk = off / SDHCI_BLOCK;
-+			uint64_t need = ((uint64_t)(off % SDHCI_BLOCK) +
-+			    (total - pos) + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
-+			uint32_t n = (uint32_t)MIN(MIN(need,
-+			    (uint64_t)(SANTONI_LOG_SIZE / SDHCI_BLOCK - blk)),
-+			    (uint64_t)(BOUNCE_SIZE / SDHCI_BLOCK));
-+
-+			error = santoni_sdhci_write_log_blocks(base + 1 + blk,
-+			    n, santoni_log_ring + (uint64_t)blk * SDHCI_BLOCK);
-+			pos += (uint64_t)(blk + n) * SDHCI_BLOCK - off;
-+		}
-+		if (!error) {
-+			struct santoni_log_header h = {
-+				.magic = "SANTONILOG1",
-+				.version = 1,
-+				.size = SANTONI_LOG_SIZE,
-+				.total = total,
-+				.seq = ++seq,
-+			};
-+
-+			bzero(bounce, SDHCI_BLOCK);
-+			memcpy(bounce, &h, sizeof(h));
-+			error = santoni_sdhci_write_log_blocks(base, 1, bounce);
-+		}
-+		if (error) {
-+			printf("SANTONI LOG: write failed (%d), stopping "
-+			    "flusher\n", error);
++		santoni_log_commit_once();
++		if (!os_atomic_load(&santoni_log_enabled, relaxed)) {
 +			return;
 +		}
-+		flushed = total;
 +	}
 +}
 +
@@ -139,6 +167,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	if (!on || !se.log_ok) {
 +		return;
 +	}
++	os_atomic_store(&santoni_log_enabled, true, relaxed);
 +	if (kernel_thread_start(santoni_log_thread, NULL, &thread) ==
 +	    KERN_SUCCESS) {
 +		thread_deallocate(thread);

@@ -6,8 +6,8 @@
 #define SGFX_UI_SLOTS 1036u
 #define SGFX_UI_CONTEXTS 32u
 #define SGFX_UI_TEXTURES 512u
-#define SGFX_UI_TEXTURE_BUDGET (12u*1024u*1024u)
-#define SGFX_UI_TEXTURE_KEEP (8u*1024u*1024u)
+#define SGFX_UI_TEXTURE_BUDGET (96u*1024u*1024u)
+#define SGFX_UI_TEXTURE_KEEP (64u*1024u*1024u)
 struct sgfx_ui_context;
 struct sgfx_ui_group;
 struct sgfx_ui_macro {void *context;void *dispatch[SGFX_UI_SLOTS];};
@@ -16,6 +16,7 @@ struct sgfx_ui_surface_ops {
     void (*release)(void *);
     bool (*lock)(void *,bool,struct sgfx_ui_surface *,uint32_t *);
     bool (*unlock)(void *,bool,uint32_t *);
+    uint32_t (*get_seed)(void *);
 };
 struct sgfx_ui_backend {
     void *context;
@@ -50,6 +51,9 @@ void *sgfx_ui_context_backend(struct sgfx_ui_context *);
 bool sgfx_ui_context_report(struct sgfx_ui_context *,struct sgfx_ui_report *);
 bool sgfx_ui_context_fail(struct sgfx_ui_context *,unsigned,uint32_t);
 bool sgfx_ui_context_attach(struct sgfx_ui_context *,uint32_t,void *,bool);
+bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *,uint32_t,void *,bool,uint32_t,uint32_t);
+bool sgfx_ui_context_attach_zerocopy(struct sgfx_ui_context *,uint32_t,void *,bool,uint32_t,uint32_t,uint32_t,
+    bool (*)(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t),bool (*)(void *,uint32_t,uint32_t *));
 bool sgfx_ui_context_refresh(struct sgfx_ui_context *,uint32_t);
 bool sgfx_ui_context_dirty(struct sgfx_ui_context *,uint32_t);
 bool sgfx_ui_context_flush(struct sgfx_ui_context *);

@@ -321,8 +321,10 @@ index b20a1cd..0a1cd00 100644
 -    return value==0x2801u && !increment;
 +    if((mode&0x3800u)==0x2000u)
 +        return !increment; /* 11-bit immediate integer */
++    /* Exact 16-bit FLUT encoding, indices 0..11. Half/absneg modifier bits
++     * and higher indices are distinct encodings, not aliases. */
 +    if((mode&0x3800u)==0x2800u)
-+        return !increment && (mode&0x3ffu)<=11u; /* FLUT lookup 0..11 */
++        return !increment && value>=0x2800u && value<=0x280bu;
 +    return false;
  }
 -static bool SGPU_IR3_FN sgpu_ir3_src3(struct execution *e,const struct sgpu_ir3_limits *l,uint32_t value,uint32_t increment)
@@ -550,11 +552,9 @@ index b20a1cd..0a1cd00 100644
 +        case IR3_BARY:
 +        case IR3_FLAT: {
 +            uint32_t inloc=IR3_CAT2_SRC1(value),ij=IR3_CAT2_SRC2(value);
-+            uint32_t a=IR3_CAT2_SRC1_R(value),b=IR3_CAT2_SRC2_R(value),nops=0;
-+            if(!IR3_CAT2_REPEAT(value) && (a || b)) nops=a|(b<<1);
-+            r->steps+=nops;
++            uint32_t a=IR3_CAT2_SRC1_R(value),b=IR3_CAT2_SRC2_R(value);
 +            uint32_t db=(IR3_CAT2_DST_CONV(value)^!IR3_CAT2_FULL(value))?1u:0u;
-+            if(IR3_CAT2_REPEAT(value) || (inloc&~0x3ffu)!=0x2000u || (inloc&0x3ffu)>=limits->varying_scalars ||
++            if(a || b || IR3_CAT2_REPEAT(value) || (inloc&~0x3ffu)!=0x2000u || (inloc&0x3ffu)>=limits->varying_scalars ||
 +                (ij&~255u) || r->input_released || !sgpu_ir3_reg(&e,0u,ij,2u,READ_ALU,false) ||
 +                !sgpu_ir3_reg(&e,db,IR3_CAT2_DST(value),1u,WRITE_ALU,false))
 +                return sgpu_ir3_diag_fail(diag,22u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);

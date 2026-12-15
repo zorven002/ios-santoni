@@ -67,13 +67,35 @@ bool sgfx_drm_status(int fd,uint32_t *submitted,uint32_t *completed)
     else ok=false;
     pthread_mutex_unlock(&lock);return ok;
 }
+bool sgfx_drm_wait_idle(int fd)
+{
+    pthread_mutex_lock(&lock);bool ok=live(fd) && sgfx_msm_render_ready(&client);
+    if(ok && client.submitted!=client.completed)ok=sgfx_wait(&client,client.submitted);
+    pthread_mutex_unlock(&lock);return ok;
+}
+bool sgfx_drm_import_iosurface(int fd,uint32_t surface_id,uint32_t flags,uint32_t *out_name)
+{
+    pthread_mutex_lock(&lock);bool ok=false;
+    if(live(fd) && sgfx_msm_render_ready(&client) && out_name) {
+        struct sgfx_bo *b=sgfx_import_iosurface(&client,surface_id,flags);
+        if(b) {*out_name=b->handle;ok=true;}
+    }
+    pthread_mutex_unlock(&lock);return ok;
+}
+bool sgfx_drm_set_surface_fence(int fd,uint32_t surface_id,uint32_t seq)
+{
+    pthread_mutex_lock(&lock);
+    bool ok=live(fd) && sgfx_msm_render_ready(&client) && sgfx_set_surface_fence(&client,surface_id,seq);
+    pthread_mutex_unlock(&lock);return ok;
+}
 void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
 {
     pthread_mutex_lock(&lock);void *p=NULL;
-    if(live(fd) && length)for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++) {
-        const struct sgfx_bo *b=&client.bo[i];
-        if(b->handle && offset==(uint64_t)b->handle<<32 && length<=b->bytes) {
-            p=sgfx_msm_map(&client,offset);break;
+    if(live(fd) && length && (offset&0xffffffffu)==0u) {
+        struct sgfx_bo *b=sgfx_lookup(&client,(uint32_t)(offset>>32));
+        if(b && length<=b->bytes) {
+            p=sgfx_msm_map(&client,offset);
+            if(p)b->cpu_dirty=true;
         }
     }
     if(!p)errno=live(fd)?EINVAL:EBADF;
@@ -81,6 +103,12 @@ void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
 }
 void sgfx_drm_bo_unmap(void *p,size_t length)
 {(void)p;(void)length;} /* The managed CPU alias belongs to GEM_CLOSE/last close. */
+void sgfx_drm_bo_mark_dirty(int fd,uint32_t handle)
+{
+    pthread_mutex_lock(&lock);
+    if(live(fd))sgfx_mark_dirty(&client,handle);
+    pthread_mutex_unlock(&lock);
+}
 int drmOpenWithType(const char *name,const char *busid,int type)
 {
     if(!name || strcmp(name,"msm") || busid || type!=DRM_NODE_RENDER)return result(-EINVAL);
@@ -129,6 +157,11 @@ int drmIoctl(int fd,unsigned long request,void *arg)
     else if(request==DRM_IOCTL_GEM_CLOSE) {
         const struct drm_gem_close *p=arg;
         r=p->pad?-EINVAL:sgfx_msm_gem_close(&client,p->handle);
+    } else if(request==DRM_IOCTL_GEM_OPEN) {
+        struct drm_gem_open *p=arg;
+        struct sgfx_bo *b=(!client.initialized || client.failed || client.closed || !p->name)?NULL:sgfx_lookup(&client,p->name);
+        if(!b)r=-ENOENT;
+        else {p->handle=b->handle;p->size=b->bytes;r=0;}
     } else r=-EOPNOTSUPP;
     pthread_mutex_unlock(&lock);
     if(r<0) {errno=-r;return -1;} /* drmIoctl follows ioctl's errno convention. */

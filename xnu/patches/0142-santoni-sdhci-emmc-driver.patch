@@ -52,7 +52,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/santoni_sdhci.c
-@@ -0,0 +1,2813 @@
+@@ -0,0 +1,2819 @@
 +/*
 + * SANTONI internal eMMC 5.1 root device (polled SDHCI MSM v4, SDCC1).
 + *
@@ -2364,6 +2364,12 @@ new file mode 100644
 +	error = sdhci_write_pio((uint32_t)lba, count, buf);
 +	lck_mtx_unlock(&santoni_sdhci_lock);
 +	return error;
++}
++
++uint64_t
++santoni_log_sys_first_block(void)
++{
++	return se.sys_first_block;
 +}
 +
 +static int

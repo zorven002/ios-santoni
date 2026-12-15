@@ -24,8 +24,8 @@ int main(int argc,char **argv)
     memcpy(code,captured_ir3_shaders[kind],128);
     struct sgpu_ir3_limits limits={.constant_scalars=20,.samplers=1,.textures=1,.varying_scalars=2,.inputs={3,0,0,0}};
     struct sgpu_ir3_result result,original;memset(&result,0xa5,sizeof(result));original=result;
-    uint32_t available=128;bool good=test==0 || test==36 || test==46 || test==47 || test==48 || test==51 || test==52 ||
-        test==59 || test==61 || test==64 || test==67 || test==72 || test==75 || test==77 || test==79 || test==80;
+    uint32_t available=128;bool good=test==0 || test==25 || test==26 || test==36 || test==46 || test==47 || test==48 || test==51 ||
+        test==52 || test==56 || test==59 || test==61 || test==64 || test==67 || test==72 || test==75 || test==77 || test==79 || test==80;
     const uint32_t *words=code;struct sgpu_ir3_limits *l=&limits;struct sgpu_ir3_result *r=&result;
     switch(test) {
     case 0:break;
@@ -50,7 +50,7 @@ int main(int argc,char **argv)
     case 19:code[9]=(code[9]&~255u)|242u;break;
     case 20:code[8]=(code[8]&~255u)|242u;high_inputs(l,242,2);break;
     case 21:code[8]=(code[8]&65535u)|(0x2c01u<<16);break;
-    case 22:code[8]=(code[8]&65535u)|(0x2802u<<16);break;
+    case 22:code[8]=(code[8]&65535u)|(0x280cu<<16);break;
     case 23:code[8]=(code[8]&65535u)|(0x6801u<<16);break;
     case 24:code[9]|=0x80000u;break;
     case 25:code[9]&=~0x300u;break;

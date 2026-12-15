@@ -17,6 +17,10 @@ struct sgfx_gles_context *sgfx_gles_create_shared_api(unsigned api,struct sgfx_g
 unsigned sgfx_gles_api(const struct sgfx_gles_context *c){return c?c->api:0;}
 bool sgfx_gles_current(struct sgfx_gles_context *c){assert(!c || c->alive);current=c;return true;}
 void sgfx_gles_destroy(struct sgfx_gles_context *c){assert(c && c->alive && current!=c);c->alive=false;destroyed++;}
+bool sgfx_gles_bind_iosurface_target(struct sgfx_gles_context *c,unsigned tex,uint32_t sid,uint32_t w,uint32_t h,uint32_t stride)
+{(void)c;(void)tex;(void)sid;(void)w;(void)h;(void)stride;return true;}
+bool sgfx_gles_flush_async(struct sgfx_gles_context *c,uint32_t sid,uint32_t *seq)
+{(void)c;(void)sid;if(seq)*seq=1;return true;}
 GLenum GL_APIENTRY glGetError(void){return GL_NO_ERROR;}
 void GL_APIENTRY glGetIntegerv(GLenum name,GLint *value){(void)name;*value=0;}
 void GL_APIENTRY glGenFramebuffers(GLsizei n,GLuint *name){assert(n==1);*name=1;}
