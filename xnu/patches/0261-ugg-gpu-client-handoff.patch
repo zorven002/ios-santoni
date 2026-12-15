@@ -1,0 +1,47 @@
+Subject: [PATCH] ugg: retire outstanding GPU work at shared-client handoff
+
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -529,8 +529,10 @@
+             c->completed=sequence;c->active=0;
+             return sgpu_graphics_drop_snapshots(c);
+         }
+-        /* Tight 10us poll for first 4.5ms covers UI batches without 100us/1ms oversleep. */
+-        c->ops.wait_us(c->ops.ctx,i<450u?10u:(i<650u?100u:1000u));
++        /* gfx_wait uses IODelay below 1ms. Keep short UI waits responsive,
++         * then let the CPU schedule other threads instead of spinning for
++         * another 20ms. The absolute timeout and fence checks stay in force. */
++        c->ops.wait_us(c->ops.ctx,now-start<4500u?10u:1000u);
+     }
+     return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
+ }
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -559,6 +559,16 @@
+     (void)owner_task;
+     uint64_t owner=(uint64_t)(uintptr_t)fTask;sgpu_graphics_range info;
+     uint64_t arg=in?a->scalarInput[0]:0;
++    /* One active sequence is shared across clients. Retire it while the
++     * graphics lock still protects the handoff, just as CPU_PREP does.
++     * A completed frame must not appear as OOM or a rejected submit. */
++    if (gfx.metal_enabled && gfx.core.active &&
++        (selector==SG_GFX_NEW || selector==SG_GFX_FREE || selector==SG_GFX_SUBMIT)) {
++        uint64_t start=gfx_prof_now_us();
++        bool ready=sgpu_graphics_wait(&gfx.core,owner,gfx.core.active);
++        gfx.prof_wait_us+=gfx_prof_now_us()-start;
++        if (!ready) {IOLockUnlock(gfx.lock);return kIOReturnTimeout;}
++    }
+     switch (selector) {
+     case SG_GFX_INFO:
+         output[0]=SGPU_GRAPHICS_UAPI_VERSION;output[1]=SGPU_PAGE;output[2]=SGPU_CHIPID;output[3]=SGPU_GMEM_BYTES;
+@@ -566,7 +576,7 @@
+         output[7]=SGPU_GRAPHICS_IB_BYTES;output[8]=gfx.core.retained_pages*SGPU_PAGE;
+         output[9]=(gfx.gles_enabled && gfx.raster_enabled && gfx.core.initialized &&
+             !gfx.core.closed && !gfx.core.quarantined && gfx.policy.vm_profile==SGPU_GRAPHICS_VM_WIDE)
+-            ? (SGPU_GRAPHICS_CAP_GLES | (gfx.metal_enabled ? (SGPU_GRAPHICS_CAP_COMPUTE | SGPU_GRAPHICS_CAP_MULTICLIENT) : 0ull)) : 0ull;
++            ? (SGPU_GRAPHICS_CAP_GLES | (gfx.metal_enabled ? (SGPU_GRAPHICS_CAP_COMPUTE | SGPU_GRAPHICS_CAP_MULTICLIENT | (1ull<<3) /* serialized submit */) : 0ull)) : 0ull;
+         /* This is audited-code availability for the explicit opt-in, never a
+          * shader/pixel/hardware pass. The userspace renderer must self-test. */
+         result=kIOReturnSuccess;break;

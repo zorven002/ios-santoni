@@ -1,0 +1,38 @@
+Subject: [PATCH] ugg: use Adreno 5xx depth enum 4 for 32-bit depth
+
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -149,7 +149,7 @@
+     bool z_active=(!clear && HAVE(c,RB_DEPTH_CNTL) && (VALUE(c,RB_DEPTH_CNTL)&0x43u)) || (clear && blit_buf==8u);
+     if(z_active || (HAVE(c,RB_DEPTH_BUFFER_BASE_LO) && VALUE(c,RB_DEPTH_BUFFER_BASE_LO))) {
+         uint32_t dfmt=HAVE(c,RB_DEPTH_BUFFER_INFO)?(VALUE(c,RB_DEPTH_BUFFER_INFO)&7u):0u;
+-        uint32_t zbpp=dfmt==1u?2u:(dfmt==2u||dfmt==3u)?4u:0u;
++        uint32_t zbpp=dfmt==1u?2u:(dfmt==2u||dfmt==4u)?4u:0u;
+         uint64_t zpitch=HAVE(c,RB_DEPTH_BUFFER_PITCH)?((uint64_t)VALUE(c,RB_DEPTH_BUFFER_PITCH)<<6):0u;
+         uint64_t zlayer=HAVE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)?((uint64_t)VALUE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)<<6):0u;
+         uint32_t zbase=HAVE(c,RB_DEPTH_BUFFER_BASE_LO)?VALUE(c,RB_DEPTH_BUFFER_BASE_LO):0u;
+@@ -565,6 +565,11 @@
+         int found=sgpu_raster_index_for(reg+i);
+         if(found<0)return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,words[i]);
+         uint32_t index=(uint32_t)found,value=words[i];
++        /* Mesa a5xx.xml: DEPTH5_NONE, DEPTH5_16, DEPTH5_24_8, DEPTH5_32.
++         * These are enums, not flags. Reject reserved combinations in both banks. */
++        if((index==R_GRAS_SU_DEPTH_BUFFER_INFO || index==R_RB_DEPTH_BUFFER_INFO) &&
++            value!=0u && value!=1u && value!=2u && value!=4u)
++            return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+         if(index>=R_GRAS_CL_VPORT_XOFFSET_0 && index<=R_GRAS_CL_VPORT_ZSCALE_0 && !sgpu_raster_finite_viewport(value))
+             return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+         if(!c->compute_enabled && (index==R_SP_CS_CONFIG || index==R_HLSQ_CS_CONFIG) && value)
+diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rules.h
+--- a/bsd/dev/santoni_gpu_raster_rules.h
++++ b/bsd/dev/santoni_gpu_raster_rules.h
+@@ -551,7 +551,7 @@
+  {.reg=0xe095,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_POLY_OFFSET_SCALE */
+  {.reg=0xe096,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_POLY_OFFSET_OFFSET */
+  {.reg=0xe097,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_POLY_OFFSET_OFFSET_CLAMP */
+- {.reg=0xe098,.allowed_bits=UINT32_C(0x3),.required_mask=UINT32_C(0xfffffffc),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_DEPTH_BUFFER_INFO */
++ {.reg=0xe098,.allowed_bits=UINT32_C(0x7),.required_mask=UINT32_C(0xfffffff8),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_DEPTH_BUFFER_INFO */
+  {.reg=0xe099,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SU_CONSERVATIVE_RAS_CNTL */
+  {.reg=0xe0a0,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SC_CNTL */
+  {.reg=0xe0a1,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* GRAS_SC_BIN_CNTL */
