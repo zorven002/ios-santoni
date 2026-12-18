@@ -1,0 +1,67 @@
+Subject: [PATCH] ugg: opt in SpringBoard Core Image as a secondary GPU app client
+
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -52,6 +52,8 @@
+     IOLock *lock;
+     task_t owner;
+     bool claimed,pools_ready,raster_enabled,gles_enabled,renderer_enabled,metal_enabled;
++    bool ci_enabled;
++    unsigned renderer_clients; /* protected by gfx.lock */
+     gfx_pool user,commands;
+     gfx_lease leases[SGPU_GRAPHICS_SLOTS];
+     sgpu_graphics core;
+@@ -427,6 +429,9 @@
+         (gles==1 && raster!=1) || (renderer==1 && gles!=1) || (metal==1 && renderer!=1) ||
+         !IOService::start(provider)) return false;
+     gfx.raster_enabled=raster==1;gfx.gles_enabled=gles==1;gfx.renderer_enabled=renderer==1;gfx.metal_enabled=metal==1;
++    int ci=0;
++    PE_parse_boot_argn("uggci",&ci,sizeof(ci));
++    gfx.ci_enabled=ci==1 && gfx.metal_enabled && gfx.renderer_enabled;
+     if (!gfx.lock) gfx.lock=IOLockAlloc();
+     if (!gfx.lock) return false;
+     setProperty(kIOUserClientClassKey,"SantoniGraphicsClient");registerService();
+@@ -440,16 +445,26 @@
+     bool observer=type==SGPU_GRAPHICS_CLIENT_OBSERVER,renderer=type==SGPU_GRAPHICS_CLIENT_RENDERER;
+     bool app_role=type==SGPU_GRAPHICS_CLIENT_APP;
+     bool app_allowed=gfx.metal_enabled && owner==current_task() && security==(void *)owner && gfx_metal_app_task(current_proc());
++    /* SpringBoard can only join as a secondary app client. Keep the
++     * compositor role and all existing application checks unchanged. */
++    bool spring_ci=app_role && !app_allowed && gfx.ci_enabled &&
++        owner==current_task() && security==(void *)owner &&
++        proc_task(current_proc())==owner &&
++        gfx_exec_matches(current_proc(),"/System/Library/CoreServices/SpringBoard.app/SpringBoard");
+     if(observer || renderer) {
+         if(!gfx.renderer_enabled || !gfx.gles_enabled || !gfx.raster_enabled ||
+             owner!=current_task() || security!=(void *)owner)return false;
+         if(renderer && !gfx_renderer_task(owner))return false;
+     }else if(app_role) {
+-        if(!app_allowed)return false;
++        if(!app_allowed && !spring_ci)return false;
+     }else if(clientHasPrivilege(security,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess && !app_allowed)return false;
+     if(!IOUserClient::initWithTask(owner,security,type))return false;
+     if(observer) {task_reference(owner);fTask=owner;fObserver=true;fClosed=false;return true;}
+     IOLockLock(gfx.lock);bool ok=false;bool multi=false;
++    if (spring_ci && (!gfx.claimed || !gfx.renderer_clients || !gfx.core.completed)) {
++        IOLockUnlock(gfx.lock);
++        return false;
++    }
+     if (!gfx.claimed && santoni_gpu_graphics_worker_ready() && sgpu_graphics_hw_ready()) {
+         gfx.claimed=true;gfx.owner=owner;task_reference(owner);
+         uint32_t profile=sgpu_graphics_hw_vm_profile();
+@@ -475,6 +490,7 @@
+         ok=sgpu_graphics_add_client(&gfx.core,(uint64_t)(uintptr_t)owner);
+         if (ok) {task_reference(owner);multi=true;}
+     }
++    if (ok && renderer) ++gfx.renderer_clients;
+     if (ok) {fTask=owner;fRenderer=renderer;fMultiClient=multi;fClosed=false;}
+     IOLockUnlock(gfx.lock);return ok;
+ }
+@@ -485,6 +501,7 @@
+     if (!fClosed) {
+         if(fObserver) {held=fTask;fTask=nullptr;}
+         else {
++            if (fRenderer && gfx.renderer_clients) --gfx.renderer_clients;
+             bool clean=sgpu_graphics_close_client(&gfx.core,(uint64_t)(uintptr_t)fTask);
+             held=fTask;
+             if (fTask==gfx.owner) gfx.owner=nullptr;
