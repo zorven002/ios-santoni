@@ -1,0 +1,109 @@
+Subject: [PATCH 0264] ugg: expose the RAM console to a local root log reader
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -58,6 +58,9 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <sys/kernel.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <kern/kalloc.h>
+ #include <os/atomic_private.h>
+ 
+ static void santoni_log_start(void);
+@@ -3248,6 +3251,7 @@
+ 
+ static char santoni_log_ring[SANTONI_LOG_SIZE];
+ static _Atomic uint64_t santoni_log_total;
++static _Atomic uint32_t santoni_log_writers;
+ static int santoni_log_chan;
+ static LCK_MTX_DECLARE(santoni_log_lock, &santoni_sdhci_grp);
+ static _Atomic bool santoni_log_enabled;
+@@ -3265,13 +3269,84 @@
+ 	if (size <= 0) {
+ 		return;
+ 	}
++	/* Reservations precede writes. A reader must skip a busy snapshot. */
++	os_atomic_inc(&santoni_log_writers, seq_cst);
+ 	uint64_t at = os_atomic_add_orig(&santoni_log_total, (uint64_t)size,
+ 	    relaxed);
+ 
+ 	for (int i = 0; i < size; i++) {
+ 		santoni_log_ring[(at + (uint64_t)i) % SANTONI_LOG_SIZE] = c[i];
+ 	}
+-}
++	os_atomic_dec(&santoni_log_writers, seq_cst);
++}
++
++/* UGG: root can fetch a slice of the existing RAM console. The uint64_t
++ * request is just a read position, never a write into the ring or storage.
++ * No dependency on the optional Android SYSTEM partition logger. */
++#define UGG_LOG_SLICE (64u << 10)
++struct ugg_log_header {
++	uint64_t first, total;
++};
++
++static int
++sysctl_ugg_conslog SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	struct ugg_log_header h;
++	uint64_t wanted;
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(wanted) ||
++	    req->oldptr == USER_ADDR_NULL || req->oldlen < sizeof(h)) {
++		return EINVAL;
++	}
++	int error = SYSCTL_IN(req, &wanted, sizeof(wanted));
++	if (error != 0) {
++		return error;
++	}
++
++	h.total = os_atomic_load(&santoni_log_total, acquire);
++	if (os_atomic_load(&santoni_log_writers, seq_cst) != 0) {
++		return EAGAIN;
++	}
++	if (wanted > h.total) {
++		return EINVAL;
++	}
++	h.first = h.total - wanted > SANTONI_LOG_SIZE ?
++	    h.total - SANTONI_LOG_SIZE : wanted;
++	size_t n = (size_t)MIN(h.total - h.first, (uint64_t)UGG_LOG_SLICE);
++	n = MIN(n, (size_t)req->oldlen - sizeof(h));
++	if (n == 0) {
++		return SYSCTL_OUT(req, &h, sizeof(h));
++	}
++	char *buf = kalloc_data(n, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t offset = (size_t)(h.first % SANTONI_LOG_SIZE);
++	size_t first = MIN(n, SANTONI_LOG_SIZE - offset);
++	memcpy(buf, santoni_log_ring + offset, first);
++	if (first < n) {
++		memcpy(buf + first, santoni_log_ring, n - first);
++	}
++	/* A concurrent wrap invalidates this slice. No partial bytes escape. */
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	if (os_atomic_load(&santoni_log_total, acquire) - h.first > SANTONI_LOG_SIZE) {
++		error = EAGAIN;
++	} else {
++		error = SYSCTL_OUT(req, &h, sizeof(h));
++		if (error == 0) {
++			error = SYSCTL_OUT(req, buf, n);
++		}
++	}
++	kfree_data(buf, n);
++	return error;
++}
++
++/* CTLFLAG_RW permits SYSCTL_IN of the per-call offset. No state is mutated. */
++SYSCTL_PROC(_kern, OID_AUTO, ugg_conslog, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_ugg_conslog, "S,ugg_log_header", "UGG console at a byte offset");
+ 
+ struct santoni_log_header {
+ 	char magic[12];

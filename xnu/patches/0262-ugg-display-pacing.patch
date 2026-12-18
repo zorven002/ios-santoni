@@ -1,0 +1,177 @@
+Subject: [PATCH] ugg: guard all layers before presenting and measure issue intervals
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -162,6 +162,10 @@
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	/* One consumer, the serialized workloop timer. No allocation per swap. */
++	uint8_t       fPresentRec[SWEET_FB_SWAP_REC_SIZE];
++	uint64_t      fPrevIssueNs;
++	uint32_t      fOnTime, fLate, fSlow, fGaps, fPeakUs, fBusy, fReplaced;
+ 	bool          fDirty;
+ 	/* topaz direct MDP scanout (VIG0 / CTL0 from TopazGpuW disp.c) */
+ 	volatile uint32_t *fVig0;
+@@ -596,13 +600,41 @@
+ 	} else {
+ 		fb->fNextVsyncNs += 16666667ULL;
+ 		if (fb->fNextVsyncNs <= cur_ns + 500000ULL) {
+-			fb->fNextVsyncNs = cur_ns + 16666667ULL;
++			/* Stay on the display timeline after a long frame. */
++			uint64_t behind = cur_ns + 500000ULL - fb->fNextVsyncNs;
++			fb->fNextVsyncNs += (behind / 16666667ULL + 1ULL) * 16666667ULL;
+ 		}
+ 	}
+ 	uint64_t rem_us = (fb->fNextVsyncNs - cur_ns + 500ULL) / 1000ULL;
+ 	if (rem_us < 500ULL) rem_us = 500ULL;
+ 	if (rem_us > SWEET_FB_VSYNC_US) rem_us = SWEET_FB_VSYNC_US;
+ 	sender->setTimeoutUS((uint32_t)rem_us);
++}
++
++static uint32_t get32(const uint8_t *, uint32_t);
++
++/* Check all source layers before changing the scanout or touching the back
++ * buffer. The caller holds them until the next replacement is latched.
++ * A power-on redraw can arrive without a newly queued swap. */
++static bool
++ugg_swap_ready(const uint8_t *rec, SweetSurface **taken)
++{
++	uint32_t mask = get32(rec, 0x104);
++	for (unsigned i = 0; i < SWEET_FB_LAYERS; ++i) {
++		uint32_t sid = get32(rec, 0x54 + 4 * i);
++		if (!(mask & (1u << i)) || !sid) continue;
++		if (!taken[i]) {
++			taken[i] = sweet_surface_copy(sid);
++			if (!taken[i]) return false;
++			sweet_hold(taken[i], true);
++		}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		uint32_t seq = sweet_surface_get_gpu_fence(taken[i]);
++		if ((seq && !santoni_gpu_graphics_wait_seq(seq)) ||
++		    sweet_surface_get_gpu_fence(taken[i]) != seq) return false;
++#endif
++	}
++	return true;
+ }
+ 
+ void
+@@ -683,16 +715,19 @@
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	if (count % 120u == 0 && (fb->fOnTime || fb->fLate || fb->fSlow || fb->fGaps || fb->fReplaced)) {
++		IOLog("UGG PACE: le25=%u le100=%u le250=%u gap=%u max_us=%u replaced=%u skipped_total=%u\n",
++		    fb->fOnTime, fb->fLate, fb->fSlow, fb->fGaps, fb->fPeakUs, fb->fReplaced, fb->fBusy);
++		fb->fOnTime = fb->fLate = fb->fSlow = fb->fGaps = fb->fPeakUs = fb->fReplaced = 0;
++	}
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
+-			memcpy(taken, fb->fPendHold, sizeof(taken));
+-			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+-		}
++		rec = fb->fPresentRec;
++		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++		fb->fDirty = false;
++		memcpy(taken, fb->fPendHold, sizeof(taken));
++		bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 	}
+ 	/* frames replaced at the previous vsync have been latched by now */
+ 	SweetSurface *retire[4];
+@@ -704,8 +739,30 @@
+ 		fb->flipBack();
+ 	}
+ 	if (rec != NULL) {
++		if (!ugg_swap_ready(rec, taken)) {
++			/* Preserve the previous direct scanout and its holds. */
++			sweet_hold_set(taken, false);
++			if (++fb->fBusy <= 4 || !(fb->fBusy & 127u))
++				IOLog("UGG FB: skipped=%u swap=%u\n", fb->fBusy, get32(rec, 0x50));
++			sweet_schedule_vsync(fb, sender);
++			return;
++		}
+ 		fb->present(rec);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		/* Issue intervals include composition and fence delays. A queued flip
++		 * is not proof of a panel latch. Keep idle periods in a separate bin. */
++		uint64_t endNs = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &endNs);
++		if (fb->fPrevIssueNs && endNs > fb->fPrevIssueNs) {
++			uint64_t us = (endNs - fb->fPrevIssueNs) / 1000u;
++			if (us > 250000u) ++fb->fGaps;
++			else {
++				if (us > fb->fPeakUs) fb->fPeakUs = (uint32_t)us;
++				if (us > 100000u) ++fb->fSlow;
++				else if (us > 25000u) ++fb->fLate;
++				else ++fb->fOnTime;
++			}
++		}
++		fb->fPrevIssueNs = endNs;
+ 		if (fb->fBpp == 3 && !fb->fScanDirect) {
+ 			/* present()/flipFrom() copied pixels to panel DRAM or fFlip[];
+ 			 * release new holds immediately and retire any prior direct
+@@ -774,6 +831,7 @@
+ 		}
+ 	}
+ 	IOLockLock(fLock);
++	if (fDirty) ++fReplaced;
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	SweetSurface *dropped[4];
+@@ -1311,12 +1369,6 @@
+ 		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
+ 			uintptr_t va = s->kernelAddress();
+ 			if (va != 0) {
+-#if defined(ARM64_BOARD_CONFIG_SANTONI)
+-				uint32_t gseq = sweet_surface_get_gpu_fence(s);
+-				if (gseq != 0) {
+-					(void)santoni_gpu_graphics_wait_seq(gseq);
+-				}
+-#endif
+ 				if (fMdp5Rgb0 && !ox && !oy && s->bytesPerRow >= fWidth * 4 &&
+ 				    (s->bytesPerRow & 0xfu) == 0 &&
+ 				    s->pixelFormat == SWEET_FB_FORMAT_BGRA) {
+@@ -1552,10 +1604,6 @@
+ 					}
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 					{
+-						uint32_t gseq = sweet_surface_get_gpu_fence(s);
+-						if (gseq != 0) {
+-							(void)santoni_gpu_graphics_wait_seq(gseq);
+-						}
+ 						if (sweet_surface_is_gpu_written(s)) {
+ 							sweet_dcache_flush((vm_offset_t)(src + s->offset),
+ 							    (unsigned)(end - s->offset));
+@@ -1665,10 +1713,6 @@
+ 		if (src != 0 && bpe == 4) {
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 			{
+-				uint32_t gseq = sweet_surface_get_gpu_fence(s);
+-				if (gseq != 0) {
+-					(void)santoni_gpu_graphics_wait_seq(gseq);
+-				}
+ 				if (sweet_surface_is_gpu_written(s)) {
+ 					uint64_t startOff = (uint64_t)s->offset + (uint64_t)sy * s->bytesPerRow;
+ 					if (last > startOff) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1467,8 +1467,10 @@
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	uint32_t gseq = sweet_surface_get_gpu_fence(s);
+-	if (gseq != 0) {
+-		(void)santoni_gpu_graphics_wait_seq(gseq);
++	if ((gseq && !santoni_gpu_graphics_wait_seq(gseq)) ||
++	    sweet_surface_get_gpu_fence(s) != gseq) {
++		s->release();
++		return kIOReturnBusy;
+ 	}
+ 	if (sweet_surface_is_gpu_written(s) && !s->wrapped &&
+ 	    s->memory != NULL && s->offset < s->memory->getLength()) {

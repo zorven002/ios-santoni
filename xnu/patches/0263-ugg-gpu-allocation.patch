@@ -1,0 +1,268 @@
+Subject: [PATCH] ugg: isolate snapshot slots, report allocation failures and verify fences
+
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -7,6 +7,13 @@
+  * These are not A530 limits or hardware throughput measurements. */
+ #define SGPU_GRAPHICS_BOS 1024u
+ #define SGPU_GRAPHICS_IBS 160u
++/* Private snapshots never compete for userspace handles. No change to
++ * userspace submission limits, total page budget or the GPU VA window. */
++#define SGPU_GRAPHICS_SLOTS (SGPU_GRAPHICS_BOS + SGPU_GRAPHICS_IBS)
++enum sgpu_alloc_reason {
++    SG_ALLOC_OK, SG_ALLOC_REQUEST, SG_ALLOC_SLOT, SG_ALLOC_VA,
++    SG_ALLOC_PAGES, SG_ALLOC_POOL, SG_ALLOC_BACKING, SG_ALLOC_COUNT
++};
+ #define SGPU_GRAPHICS_HT_SIZE 4096u
+ #define SGPU_GRAPHICS_HT_MASK (SGPU_GRAPHICS_HT_SIZE-1u)
+ #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
+@@ -107,7 +114,8 @@
+     uint64_t owner;
+     uint64_t clients[SGPU_GRAPHICS_MAX_CLIENTS];
+     uint32_t client_count;
+-    struct sgpu_graphics_bo bo[SGPU_GRAPHICS_BOS];
++    struct sgpu_graphics_bo bo[SGPU_GRAPHICS_SLOTS];
++    uint32_t alloc_reason, alloc_failures[SG_ALLOC_COUNT];
+     uint64_t pa[SGPU_GRAPHICS_MAX_PAGES];
+     uint8_t physical_used[SGPU_GRAPHICS_MAX_PAGES], va_used[SGPU_GRAPHICS_WIDE_PAGES];
+     uint32_t va_base,va_pages,physical_pages,bo_bytes;
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -10,7 +10,7 @@
+ #define CLIENT_PTE_RW (CLIENT_PTE_FLAGS|(1ull<<6))
+ #define CLIENT_FN __attribute__((noinline))
+ _Static_assert(SGPU_GRAPHICS_WIDE_VA==0x08000000u,"separate Santoni guest VA");
+-_Static_assert(SGPU_GRAPHICS_MAX_PAGES+SGPU_GRAPHICS_BOS+1u<=SGPU_GRAPHICS_WIDE_PAGES,"owned buffers and guards fit");
++_Static_assert(SGPU_GRAPHICS_MAX_PAGES+SGPU_GRAPHICS_SLOTS+1u<=SGPU_GRAPHICS_WIDE_PAGES,"owned buffers and guards fit");
+ 
+ static bool CLIENT_FN sgpu_graphics_has_client(const struct sgpu_graphics *c, uint64_t owner)
+ {
+@@ -89,7 +89,7 @@
+ {
+     if (!c->error) c->error=error;
+     c->quarantined=true;
+-    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++)
++    for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++)
+         if (c->bo[i].live && c->bo[i].exposed) c->bo[i].quarantine=true;
+     return false;
+ }
+@@ -154,7 +154,7 @@
+     uintptr_t length=(uintptr_t)pages*SGPU_PAGE,pa_length=(uintptr_t)pages*8;
+     if (va>UINTPTR_MAX-length || pa>UINTPTR_MAX-pa_length ||
+         (va<pa+pa_length && pa<va+length)) return false;
+-    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live) {
++    for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (c->bo[i].live) {
+         uintptr_t old=(uintptr_t)c->bo[i].memory.va,bytes=(uintptr_t)c->bo[i].pages*SGPU_PAGE;
+         if (va<old+bytes && old<va+length) return false;
+     }
+@@ -165,22 +165,31 @@
+     }
+     return true;
+ }
++static uint32_t CLIENT_FN sgpu_alloc_failure(struct sgpu_graphics *c, enum sgpu_alloc_reason reason)
++{
++    c->alloc_reason=reason;
++    ++c->alloc_failures[reason];
++    return 0;
++}
+ static uint32_t CLIENT_FN sgpu_graphics_allocate(struct sgpu_graphics *c,
+     uint64_t owner_tag, uint32_t bytes, uint32_t flags, bool private_ib)
+ {
+     if (!bytes || bytes>c->bo_bytes || (flags!=SGPU_GRAPHICS_RO && flags!=SGPU_GRAPHICS_RW) ||
+-        c->active || !c->next_handle || c->next_handle>=0x7fffffffu) return 0;
++        c->active || !c->next_handle || c->next_handle>=0x7fffffffu) return sgpu_alloc_failure(c,SG_ALLOC_REQUEST);
+     if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
+     uint32_t pages=(bytes+SGPU_PAGE-1)/SGPU_PAGE;
+-    unsigned slot=0;
+-    while (slot<SGPU_GRAPHICS_BOS && c->bo[slot].live) slot++;
++    unsigned slot=private_ib?SGPU_GRAPHICS_BOS:0;
++    unsigned limit=private_ib?SGPU_GRAPHICS_SLOTS:SGPU_GRAPHICS_BOS;
++    while (slot<limit && c->bo[slot].live) slot++;
++    if (slot==limit) return sgpu_alloc_failure(c,SG_ALLOC_SLOT);
+     bool small=(!private_ib && pages<256u);
+     uint32_t first=sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1,small || private_ib);
+     uint32_t physical=sgpu_graphics_run(c->physical_used,c->physical_pages,0,pages,small);
+-    if (slot==SGPU_GRAPHICS_BOS || first==c->va_pages || physical==c->physical_pages) return 0;
++    if (first==c->va_pages) return sgpu_alloc_failure(c,SG_ALLOC_VA);
++    if (physical==c->physical_pages) return sgpu_alloc_failure(c,SG_ALLOC_PAGES);
+     struct sgpu_graphics_memory m={0};
+-    if (!c->ops.allocate(c->ops.ctx,pages*SGPU_PAGE,private_ib,&m)) return 0;
+-    if (!sgpu_graphics_memory_valid(c,&m,pages)) {c->ops.release(c->ops.ctx,&m);return 0;}
++    if (!c->ops.allocate(c->ops.ctx,pages*SGPU_PAGE,private_ib,&m)) return sgpu_alloc_failure(c,SG_ALLOC_POOL);
++    if (!sgpu_graphics_memory_valid(c,&m,pages)) {c->ops.release(c->ops.ctx,&m);return sgpu_alloc_failure(c,SG_ALLOC_BACKING);}
+     uint32_t handle=c->next_handle++;
+     struct sgpu_graphics_bo *b=&c->bo[slot];
+     *b=(struct sgpu_graphics_bo){.memory=m,.owner_tag=private_ib?0u:owner_tag,.handle=handle,.bytes=bytes,.first=first,
+@@ -211,7 +220,9 @@
+ }
+ uint32_t CLIENT_FN sgpu_graphics_new(struct sgpu_graphics *c, uint64_t owner, uint32_t bytes, uint32_t flags)
+ {
+-    return sgpu_graphics_admitted(c,owner)?sgpu_graphics_allocate(c,owner,bytes,flags,false):0;
++    if (!sgpu_graphics_admitted(c,owner)) return 0;
++    c->alloc_reason=SG_ALLOC_OK;
++    return sgpu_graphics_allocate(c,owner,bytes,flags,false);
+ }
+ uint32_t CLIENT_FN sgpu_graphics_import(struct sgpu_graphics *c, uint64_t owner, uint32_t bytes,
+     uint32_t flags, const struct sgpu_graphics_memory *m)
+@@ -227,7 +238,7 @@
+     uintptr_t length=(uintptr_t)pages*SGPU_PAGE,pa_length=(uintptr_t)pages*8u;
+     if (va_k>UINTPTR_MAX-length || pa_k>UINTPTR_MAX-pa_length ||
+         (va_k<pa_k+pa_length && pa_k<va_k+length)) return 0;
+-    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live) {
++    for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (c->bo[i].live) {
+         if (c->bo[i].imported && c->bo[i].owner_tag!=owner) continue;
+         uintptr_t old=(uintptr_t)c->bo[i].memory.va,ob=(uintptr_t)c->bo[i].pages*SGPU_PAGE;
+         if (va_k<old+ob && old<va_k+length) return 0;
+@@ -419,7 +430,7 @@
+     memcpy(input,ibs,ni*sizeof(input[0]));
+     c->use_write_mask=false;
+     if (++c->submit_gen==0u) {
+-        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {c->bo[i].seen_gen=0;c->bo[i].snap_gen=0;}
++        for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) {c->bo[i].seen_gen=0;c->bo[i].snap_gen=0;}
+         c->submit_gen=1u;
+     }
+     uint32_t gen=c->submit_gen;
+@@ -548,7 +559,7 @@
+         if (c->client_count<=1u) c->closed=true;
+         return false;
+     }
+-    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live && !c->bo[i].private_ib && c->bo[i].owner_tag==owner)
++    for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (c->bo[i].live && !c->bo[i].private_ib && c->bo[i].owner_tag==owner)
+         if (!sgpu_graphics_retire(c,&c->bo[i])) {c->closed=true;return false;}
+     for (unsigned i=0;i<SGPU_GRAPHICS_MAX_CLIENTS;i++) if (c->clients[i]==owner) {
+         c->clients[i]=0;if (c->client_count) c->client_count--;break;
+@@ -558,7 +569,7 @@
+         for (unsigned i=0;i<SGPU_GRAPHICS_MAX_CLIENTS;i++) if (c->clients[i]) {c->owner=c->clients[i];break;}
+     }
+     if (c->client_count==0u) {
+-        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live)
++        for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (c->bo[i].live)
+             if (!sgpu_graphics_retire(c,&c->bo[i])) {c->closed=true;return false;}
+         memset(c->bo_ht,0,sizeof(c->bo_ht));
+         memset(c->snap_pool,0,sizeof(c->snap_pool));c->snapshot_count=0;c->submit_nb=0;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -53,7 +53,7 @@
+     task_t owner;
+     bool claimed,pools_ready,raster_enabled,gles_enabled,renderer_enabled,metal_enabled;
+     gfx_pool user,commands;
+-    gfx_lease leases[SGPU_GRAPHICS_BOS];
++    gfx_lease leases[SGPU_GRAPHICS_SLOTS];
+     sgpu_graphics core;
+     sgpu_graphics_snapshot snapshots[SGPU_GRAPHICS_IBS];
+     uint32_t snapshot_count;
+@@ -237,7 +237,7 @@
+ }
+ static gfx_lease * __attribute__((noinline)) gfx_lease_for(const sgpu_graphics_memory *m)
+ {
+-    uintptr_t value=m->cookie,first=(uintptr_t)&gfx.leases[0],end=(uintptr_t)&gfx.leases[SGPU_GRAPHICS_BOS];
++    uintptr_t value=m->cookie,first=(uintptr_t)&gfx.leases[0],end=(uintptr_t)&gfx.leases[SGPU_GRAPHICS_SLOTS];
+     if (value<first || value>=end || (value-first)%sizeof(gfx_lease)) return nullptr;
+     gfx_lease *l=(gfx_lease *)value;
+     if (!l->live || m->pages!=l->pages) return nullptr;
+@@ -250,9 +250,9 @@
+ {
+     if (!bytes || (bytes&(SGPU_PAGE-1)) || !out) return false;
+     gfx_pool *p=private_ib?&gfx.commands:&gfx.user;
+-    uint32_t pages=bytes/SGPU_PAGE,first=p->pages,slot=SGPU_GRAPHICS_BOS;
++    uint32_t pages=bytes/SGPU_PAGE,first=p->pages,slot=SGPU_GRAPHICS_SLOTS;
+     if (pages>p->pages) return false;
+-    for (uint32_t i=0;i<SGPU_GRAPHICS_BOS;i++) if (!gfx.leases[i].live) {slot=i;break;}
++    for (uint32_t i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (!gfx.leases[i].live) {slot=i;break;}
+     if (!private_ib && pages<256u) {
+         uint32_t i=p->pages-pages;
+         for (;;) {
+@@ -268,7 +268,7 @@
+             if (j==pages) {first=i;break;}i+=j;
+         }
+     }
+-    if (slot==SGPU_GRAPHICS_BOS || first==p->pages) return false;
++    if (slot==SGPU_GRAPHICS_SLOTS || first==p->pages) return false;
+     gfx.leases[slot]={p,first,pages,true};
+     for (uint32_t i=0;i<pages;i++) p->used[first+i]=1;
+     *out={p->bytes+first*SGPU_PAGE,&p->pa[first],(uintptr_t)&gfx.leases[slot],pages};
+@@ -297,10 +297,11 @@
+ }
+ extern "C" bool __attribute__((noinline)) santoni_gpu_graphics_wait_seq(uint32_t seq)
+ {
+-    if (!seq || !gfx.lock) return true;
++    if (!seq) return true;
++    if (!gfx.lock) return false;
+     IOLockLock(gfx.lock);
+-    bool ok=true;
+-    if (gfx.claimed && gfx.core.initialized && !gfx.core.closed &&
++    bool ok=gfx.core.initialized && seq<=gfx.core.completed;
++    if (!ok && gfx.claimed && gfx.core.initialized && !gfx.core.closed &&
+         !gfx.core.quarantined && gfx.core.active==seq) {
+         ok=sgpu_graphics_wait(&gfx.core,gfx.core.owner,seq);
+     }
+@@ -510,7 +511,7 @@
+     (void)fRenderer;IOReturn result=kIOReturnBadArgument;
+     sgpu_graphics_range info;
+     if (sgpu_graphics_info(&gfx.core,(uint64_t)(uintptr_t)fTask,handle,&info)) {
+-        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++        for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[i];if (!b->live || b->handle!=handle || b->private_ib) continue;
+             gfx_lease *l=gfx_lease_for(&b->memory);
+             if (!l || l->pool!=&gfx.user) break;
+@@ -587,10 +588,13 @@
+                 output[0]=handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=handle;result=kIOReturnSuccess;
+             } else {
+                 static uint32_t oom_logs=0;
+-                if (oom_logs<8u) {
+-                    oom_logs++;
+-                    IOLog("SANTONI GPU: BO_NEW OOM #%u bytes=%u ret_pages=%u/%u\n",
+-                        oom_logs,(uint32_t)arg,gfx.core.retained_pages,gfx.core.physical_pages);
++                const uint32_t cause=gfx.core.alloc_reason;
++                ++oom_logs;
++                if (oom_logs<=8u || (oom_logs&127u)==0u ||
++                    (cause && gfx.core.alloc_failures[cause]==1u)) {
++                    IOLog("SANTONI GPU: BO_NEW OOM #%u bytes=%u ret_pages=%u/%u cause=%u hits=%u active=%u err=%u\n",
++                        oom_logs,(uint32_t)arg,gfx.core.retained_pages,gfx.core.physical_pages,
++                        cause,gfx.core.alloc_failures[cause],gfx.core.active,gfx.core.error);
+                 }
+                 result=kIOReturnNoMemory;
+             }
+@@ -667,7 +671,7 @@
+         if (!sid64 || sid64>UINT32_MAX || (flags64!=SGPU_GRAPHICS_RO && flags64!=SGPU_GRAPHICS_RW)) break;
+         uint32_t sid=(uint32_t)sid64,flags=(uint32_t)flags64;
+         bool already=false;
+-        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++        for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[i];
+             if (!b->live || !b->imported || b->owner_tag!=owner) continue;
+             gfx_lease *l=gfx_lease_for(&b->memory);
+@@ -728,7 +732,7 @@
+             result=kIOReturnUnsupported;break;
+         }
+         bool raced=false;
+-        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++        for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[i];
+             if (!b->live || !b->imported || b->owner_tag!=owner) continue;
+             gfx_lease *l=gfx_lease_for(&b->memory);
+@@ -753,9 +757,9 @@
+             s->release();
+             result=kIOReturnNotReady;break;
+         }
+-        uint32_t slot=SGPU_GRAPHICS_BOS;
+-        for (uint32_t i=0;i<SGPU_GRAPHICS_BOS;i++) if (!gfx.leases[i].live) {slot=i;break;}
+-        if (slot==SGPU_GRAPHICS_BOS) {
++        uint32_t slot=SGPU_GRAPHICS_SLOTS;
++        for (uint32_t i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (!gfx.leases[i].live) {slot=i;break;}
++        if (slot==SGPU_GRAPHICS_SLOTS) {
+             IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
+             s->release();
+             result=kIOReturnNoMemory;break;
+@@ -769,7 +773,7 @@
+             result=kIOReturnSuccess;
+         } else {
+             bool owned=false;
+-            for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++            for (unsigned i=0;i<SGPU_GRAPHICS_SLOTS;i++) {
+                 if (gfx.core.bo[i].live && gfx.core.bo[i].memory.cookie==(uintptr_t)&gfx.leases[slot]) {
+                     owned=true;break;
+                 }
