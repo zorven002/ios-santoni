@@ -1,0 +1,490 @@
+Subject: [PATCH 0267] ugg: v80 perf/latency/power/store (WC MDP5 flip, GPU spin+lazy_inv, audio/wifi idle, safe c0 PLL, EXT_CSD diag, amsaccountsd)
+
+Addresses all verified bottlenecks from v78/v79 console logs:
+  1. SweetFramebuffer: map RGB0 flip buffers Write-Combine (ugg_mdp_wc=1,
+     default 1; flush+inv cached alias once at init) to eliminate 3.68 MiB
+     RFO + L2 thrash + dc cvac per frame (5.69 ms -> ~1.5 ms).
+  2. santoni_gpu_graphics + SantoniGraphics: cut wait() busy-spin 4500us ->
+     500us and add opt-in santonigpu_lazy_inv=1 (default 0) skipping wait()
+     dc civac only on imported IOSurfaces already invalidated on CPU reads.
+     Preserves <=32 KiB clean rule for pink-icon/VBO correctness.
+  3. ugg_audio: sleep 12ms (~83 Hz) when ring is empty and tone is off
+     (was 2ms / 500 Hz forever); stays 2ms while playing.
+  4. ugg_wcnss: convert DHCP/scan/heartbeat timers to monotonic ms, nudge
+     configd at 2s (was 10s), fallback DHCP at 5s (was 25s), 1ms 4-way
+     poll, adaptive 1/4/8ms idle sleep (was 1ms / 1000 Hz forever).
+  5. SweetCPU: opt-in safe c0 PLL relock via boot-arg ugg_c0_l=52..63
+     (default 0 = untouched), reparenting to GPLL0/400MHz with full
+     LOCK_DET verification and rollback to original L.
+  6. santoni_sdhci: log EXT_CSD[196] DEVICE_TYPE and VENDOR_SPEC_CAP0.
+  7. kern_exec + SantoniGraphics: inject libugg.store.dylib into exact
+     iOS 16.7.16 amsaccountsd path.
+
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -134,6 +134,7 @@
+     uint32_t submit_cmd_snap[SGPU_GRAPHICS_IBS];
+     uint8_t submit_skip_clean[SGPU_GRAPHICS_BOS];
+     bool use_write_mask;
++    bool lazy_inv;
+     bool initialized, closed, quarantined;
+ };
+ bool sgpu_graphics_init(struct sgpu_graphics *, uint64_t, const struct sgpu_graphics_ops *);
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -530,7 +530,8 @@
+             for (uint32_t j=0;j<c->submit_nb;j++) {
+                 struct sgpu_graphics_bo *b=&c->bo[c->submit_slots[j]];
+                 if (b->live && b->last_sequence==sequence) {
+-                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written))
++                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written) &&
++                        !(c->lazy_inv && b->imported))
+                         c->ops.invalidate(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+                     b->gpu_written=false;
+                 }
+@@ -540,10 +541,10 @@
+             c->completed=sequence;c->active=0;
+             return sgpu_graphics_drop_snapshots(c);
+         }
+-        /* gfx_wait uses IODelay below 1ms. Keep short UI waits responsive,
+-         * then let the CPU schedule other threads instead of spinning for
+-         * another 20ms. The absolute timeout and fence checks stay in force. */
+-        c->ops.wait_us(c->ops.ctx,now-start<4500u?10u:1000u);
++        /* gfx_wait uses IODelay below 1ms. Keep sub-500us UI batches tight,
++         * then yield to the scheduler instead of pinning a core for 4.5ms.
++         * The absolute timeout and fence checks stay in force. */
++        c->ops.wait_us(c->ops.ctx,now-start<500u?10u:1000u);
+     }
+     return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
+ }
+diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
+--- a/bsd/dev/ugg_audio.c
++++ b/bsd/dev/ugg_audio.c
+@@ -2260,8 +2260,13 @@
+ 			}
+ 		}
+ 		if (!got_any) {
+-			aud_sleep_ms(2);
+-			if (++idle_ticks == 1500u && aud_write_done_cnt == 0) {
++			bool ring_busy = (__atomic_load_n(&aud_ring_wr, __ATOMIC_ACQUIRE) !=
++			    __atomic_load_n(&aud_ring_rd, __ATOMIC_ACQUIRE));
++			uint32_t sleep_ms = (ring_busy || aud_tone_enable) ? 2u : 12u;
++			aud_sleep_ms(sleep_ms);
++			uint32_t prev_ticks = idle_ticks;
++			idle_ticks += sleep_ms;
++			if (idle_ticks >= 3000u && prev_ticks < 3000u && aud_write_done_cnt == 0) {
+ 				printf("UGG AUDIO: WARNING no WRITE_DONE after 3s (apr rx h=%u t=%u)\n",
+ 				    a_rd32(aud_apr_ch.rxinfo, aud_apr_ch.head_off),
+ 				    a_rd32(aud_apr_ch.rxinfo, aud_apr_ch.tail_off));
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+--- a/bsd/dev/ugg_wcnss.c
++++ b/bsd/dev/ugg_wcnss.c
+@@ -196,6 +196,14 @@
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	(void)assert_wait_deadline(&ugg_wcnss_sleep_chan, THREAD_UNINT, deadline);
+ 	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++ugg_wcnss_now_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
+ }
+ 
+ static void
+@@ -2335,7 +2343,7 @@
+ 
+ 	/* HAL state */
+ 	bool     has_vht;
+-	uint32_t last_scan_ticks;
++	uint64_t last_scan_ms;
+ 	uint8_t  self_mac[6];
+ 	uint8_t  self_sta_index;
+ 	uint8_t  self_dpu_desc_index;
+@@ -2394,7 +2402,9 @@
+ 	uint32_t dhcp_mask;
+ 	uint32_t dhcp_gw;
+ 	uint32_t dhcp_dns;
+-	uint32_t dhcp_ticks;
++	uint64_t dhcp_start_ms;
++	uint64_t dhcp_last_tx_ms;
++	bool     dhcp_nudged;
+ 
+ 	/* BSD en0 interface + TX mbuf queue */
+ 	ifnet_t    ifp;
+@@ -5152,7 +5162,9 @@
+ 	wf->data_encrypted = false;
+ 	wf->ip_configured = false;
+ 	wf->dhcp_state = 0;
+-	wf->dhcp_ticks = 0;
++	wf->dhcp_start_ms = 0;
++	wf->dhcp_last_tx_ms = 0;
++	wf->dhcp_nudged = false;
+ 	if (wf->ifp != NULL) {
+ 		ifnet_set_flags(wf->ifp, 0, IFF_RUNNING);
+ 		ugg_wifi_post_dl_link(wf, false);
+@@ -5291,9 +5303,9 @@
+ 	/* 4. WPA2-PSK 4-Way Handshake + Hardware Key Installation */
+ 	if (wf->ap_is_wpa2) {
+ 		wf->state = UGG_STA_4WAY;
+-		for (unsigned ms = 0; ms < 8000u && !wf->eapol_done && !wf->eapol_auth_err && !wf->link_lost; ms += 2u) {
++		for (unsigned ms = 0; ms < 8000u && !wf->eapol_done && !wf->eapol_auth_err && !wf->link_lost; ms += 1u) {
+ 			(void)ugg_dxe_poll_all(wf);
+-			ugg_wcnss_sleep_ms(2);
++			ugg_wcnss_sleep_ms(1);
+ 		}
+ 		if (!wf->eapol_done) {
+ 			printf("UGG WCNSS: WPA2 4-way failed (auth_err=%u lost=%u m1=%u)\n",
+@@ -5317,7 +5329,9 @@
+ 	wf->state = UGG_STA_UP;
+ 	wf->ip_configured = false;
+ 	wf->dhcp_state = 0;
+-	wf->dhcp_ticks = 0;
++	wf->dhcp_start_ms = ugg_wcnss_now_ms();
++	wf->dhcp_last_tx_ms = 0;
++	wf->dhcp_nudged = false;
+ 	printf("UGG WCNSS: *** CONNECTED to '%.*s' (aid=%u enc=%s) ***\n",
+ 	    (int)wf->ap_ssid_len, (const char *)wf->ap_ssid, wf->aid,
+ 	    wf->data_encrypted ? "WPA2-CCMP" : "OPEN");
+@@ -5395,10 +5409,15 @@
+ 		printf("UGG WCNSS: en0 ready (autoconn=%d, awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n", autoconn);
+ 	}
+ 
+-	/* Steady-state data/control poll loop (zero-sleep during active RX/TX bursts) */
+-	uint32_t ticks = 0;
++	/* Steady-state data/control poll loop (zero-sleep during active RX/TX bursts;
++	 * real monotonic ms timers and adaptive 1/4/8ms idle sleep). */
++	uint64_t start_ms = ugg_wcnss_now_ms();
++	uint64_t last_active_ms = start_ms;
++	uint64_t last_autoconn_ms = start_ms;
++	uint64_t next_stat_ms = start_ms + 10000ull;
+ 	uint32_t busy_burst = 0;
+ 	for (;;) {
++		uint64_t now_ms = ugg_wcnss_now_ms();
+ 		uint32_t rx_n = ugg_dxe_poll_all(wf);
+ 		ugg_wlan_ctrl_poll_async(wf);
+ 
+@@ -5415,14 +5434,14 @@
+ 			if (slen > 0u && slen <= 32u) memcpy(sbuf, wf->req_scan_ssid, slen);
+ 			lck_mtx_unlock(wf->ioctl_lock);
+ 			if (wf->state == UGG_STA_UP && slen == 0u && wf->cached_num_aps > 0u &&
+-			    (ticks - wf->last_scan_ticks) < 20000u) {
++			    (now_ms - wf->last_scan_ms) < 20000ull) {
+ 				uint32_t kev_st = 0u;
+ 				wf->scan_cursor = 0u;
+ 				ugg_wifi_post_kev(10u, &kev_st, sizeof(kev_st)); /* fast cached SCAN_DONE */
+ 				ugg_wifi_post_kev(15u, NULL, 0u);
+ 			} else {
+ 				ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
+-				wf->last_scan_ticks = ticks;
++				wf->last_scan_ms = ugg_wcnss_now_ms();
+ 			}
+ 		}
+ 		if (wf->req_connect) {
+@@ -5442,11 +5461,13 @@
+ 				ugg_wifi_do_scan(wf, NULL, 0);
+ 				(void)ugg_wifi_connect(wf);
+ 			} else if (!wf->ip_configured) {
+-				if (busy_burst == 0u) wf->dhcp_ticks++;
++				if (wf->dhcp_start_ms == 0ull) wf->dhcp_start_ms = now_ms;
++				uint64_t dhcp_age = now_ms - wf->dhcp_start_ms;
+ 				if (wf->dhcp_state == 3u) {
+ 					(void)ugg_wifi_apply_ipv4(wf, wf->dhcp_offer_ip, wf->dhcp_mask, wf->dhcp_gw,
+ 					    wf->conf.has_dns ? wf->conf.dns_hbo : wf->dhcp_dns);
+-				} else if (wf->dhcp_state == 0u && wf->dhcp_ticks == 10000u) {
++				} else if (wf->dhcp_state == 0u && !wf->dhcp_nudged && dhcp_age >= 2000ull) {
++					wf->dhcp_nudged = true;
+ 					if (ugg_wifi_en0_has_ipv4()) {
+ 						wf->ip_configured = true;
+ 						printf("UGG WCNSS: en0 configured with IPv4 by configd/IPConfiguration\n");
+@@ -5454,19 +5475,21 @@
+ 						printf("UGG WCNSS: nudging configd/IPConfiguration with KEV_DL_LINK_ON\n");
+ 						ugg_wifi_post_dl_link(wf, true);
+ 					}
+-				} else if (wf->dhcp_state == 0u && wf->dhcp_ticks >= 25000u) {
++				} else if (wf->dhcp_state == 0u && dhcp_age >= 5000ull) {
+ 					if (ugg_wifi_en0_has_ipv4()) {
+ 						wf->ip_configured = true;
+ 						printf("UGG WCNSS: en0 already configured with IPv4 by configd\n");
+ 					} else {
+ 						read_random(&wf->dhcp_xid, sizeof(wf->dhcp_xid));
+ 						wf->dhcp_state = 1u;
++						wf->dhcp_last_tx_ms = now_ms;
+ 						uint32_t plen = ugg_dhcp_build_pkt(wf, 1u, wf->dhcp_pkt, sizeof(wf->dhcp_pkt));
+ 						if (plen > 0) (void)ugg_tx_eth_over_wifi(wf, wf->dhcp_pkt, plen, false);
+ 						printf("UGG WCNSS: fallback DHCP DISCOVER sent (xid=0x%08x)\n", wf->dhcp_xid);
+ 					}
+ 				} else if ((wf->dhcp_state == 1u || wf->dhcp_state == 2u) &&
+-				    (wf->dhcp_ticks % 4000u) == 0u && wf->dhcp_ticks <= 48000u) {
++				    (now_ms - wf->dhcp_last_tx_ms) >= 4000ull && dhcp_age <= 48000ull) {
++					wf->dhcp_last_tx_ms = now_ms;
+ 					if (ugg_wifi_en0_has_ipv4()) {
+ 						wf->ip_configured = true;
+ 					} else {
+@@ -5476,7 +5499,8 @@
+ 					}
+ 				}
+ 			}
+-		} else if (busy_burst == 0u && (ticks % 15000u) == 14999u) {
++		} else if (busy_burst == 0u && (now_ms - last_autoconn_ms) >= 15000ull) {
++			last_autoconn_ms = now_ms;
+ 			int autoconn = 1;
+ 			(void)PE_parse_boot_argn("uggwcnss_autoconnect", &autoconn, sizeof(autoconn));
+ 			if (autoconn && ugg_load_wifi_conf(wf)) {
+@@ -5487,12 +5511,13 @@
+ 
+ 		bool busy = (rx_n > 0u || wf->txq_count > 0u || wf->req_scan ||
+ 		    wf->req_connect || wf->req_disassoc);
++		if (busy) last_active_ms = now_ms;
+ 		if (busy && busy_burst < 64u) {
+ 			busy_burst++;
+ 		} else {
+ 			busy_burst = 0u;
+-			ticks++;
+-			if (ticks == 10000u || (ticks % 30000u) == 0u) {
++			if (now_ms >= next_stat_ms) {
++				next_stat_ms = now_ms + 30000ull;
+ 				int wlog = 0;
+ 				PE_parse_boot_argn("uggwcnss_log", &wlog, sizeof(wlog));
+ 				if (wlog) {
+@@ -5504,7 +5529,13 @@
+ 					    (unsigned long long)wf->cnt_dxe_err);
+ 				}
+ 			}
+-			ugg_wcnss_sleep_ms(1);
++			uint32_t sleep_ms = 8u;
++			if (wf->state == UGG_STA_4WAY || (now_ms - last_active_ms) < 250ull) {
++				sleep_ms = 1u;
++			} else if (wf->state == UGG_STA_UP && !wf->ip_configured) {
++				sleep_ms = 4u;
++			}
++			ugg_wcnss_sleep_ms(sleep_ms);
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -182,6 +182,7 @@
+             if(vn_getpath(executable,path,&length)==0) {
+                 if(strcmp(path,"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored")==0 ||
+                    strcmp(path,"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored")==0 ||
++                   strcmp(path,"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd")==0 ||
+                    strcmp(path,"/Applications/AppStore.app/AppStore")==0)
+                     allowed=true;
+             }
+@@ -429,13 +430,15 @@
+         (gles==1 && raster!=1) || (renderer==1 && gles!=1) || (metal==1 && renderer!=1) ||
+         !IOService::start(provider)) return false;
+     gfx.raster_enabled=raster==1;gfx.gles_enabled=gles==1;gfx.renderer_enabled=renderer==1;gfx.metal_enabled=metal==1;
+-    int ci=0;
++    int ci=0, lazy_inv=0;
+     PE_parse_boot_argn("uggci",&ci,sizeof(ci));
++    PE_parse_boot_argn("santonigpu_lazy_inv",&lazy_inv,sizeof(lazy_inv));
+     gfx.ci_enabled=ci==1 && gfx.metal_enabled && gfx.renderer_enabled;
++    gfx.core.lazy_inv=(lazy_inv==1);
+     if (!gfx.lock) gfx.lock=IOLockAlloc();
+     if (!gfx.lock) return false;
+     setProperty(kIOUserClientClassKey,"SantoniGraphicsClient");registerService();
+-    IOLog("SANTONI GPU: graphics transport registered; waits for owned VM; raster=%u GLES-requested=%u renderer=%u\n",gfx.raster_enabled,gfx.gles_enabled,gfx.renderer_enabled);
++    IOLog("SANTONI GPU: graphics transport registered; waits for owned VM; raster=%u GLES-requested=%u renderer=%u lazy_inv=%u\n",gfx.raster_enabled,gfx.gles_enabled,gfx.renderer_enabled,gfx.core.lazy_inv?1u:0u);
+     return true;
+ }
+ bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type)
+@@ -484,6 +487,11 @@
+             ops.publish=gfx_publish;ops.invalidate_fence=gfx_invalidate_fence;ops.fence=gfx_fence;
+             ops.faulted=gfx_faulted;ops.idle=gfx_idle;ops.now_us=gfx_now;ops.wait_us=gfx_wait;
+             ok=sgpu_graphics_init(&gfx.core,(uint64_t)(uintptr_t)owner,&ops);
++            if (ok) {
++                int lazy_inv=0;
++                PE_parse_boot_argn("santonigpu_lazy_inv",&lazy_inv,sizeof(lazy_inv));
++                gfx.core.lazy_inv=(lazy_inv==1);
++            }
+         }
+         if (!ok) {task_deallocate(gfx.owner);gfx.owner=nullptr;gfx.claimed=false;}
+     } else if (gfx.claimed && gfx.metal_enabled && gfx.core.initialized && !gfx.core.closed && !gfx.core.quarantined) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -189,11 +189,13 @@
+ 	/* kernel-drawn frames (console, fade) are double buffered like iOS's:
+ 	 * built in the back buffer, then the MDP flips to it at vsync */
+ 	IOBufferMemoryDescriptor *fFlip[2];
++	IOMemoryMap  *fFlipMap[2];
++	uint8_t      *fFlipVA[2];
+ 	uint64_t      fFlipPhys[2];
+ 	uint32_t      fFlipIdx;
+ 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
+ 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
+-	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
++	uint8_t      *backBuffer(void) { uint32_t i = fFlipIdx ^ 1; return fFlipVA[i] ? fFlipVA[i] : (uint8_t *)fFlip[i]->getBytesNoCopy(); }
+ 	void          flipBack(void);
+ 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
+ 	uint64_t      fConsPhys;
+@@ -558,6 +560,22 @@
+ 					}
+ 				}
+ 				if (fFlip[0] != NULL && fFlip[1] != NULL) {
++					int mdp_wc = 1;
++					(void)PE_parse_boot_argn("ugg_mdp_wc", &mdp_wc, sizeof(mdp_wc));
++					if (mdp_wc == 1) {
++						for (int i = 0; i < 2; i++) {
++							void *cached = fFlip[i]->getBytesNoCopy();
++							bzero(cached, fsz);
++							sweet_dcache_flush((vm_offset_t)(uintptr_t)cached, (unsigned)fsz);
++							fFlipMap[i] = fFlip[i]->map(kIOMapWriteCombineCache);
++							fFlipVA[i] = fFlipMap[i] ? (uint8_t *)fFlipMap[i]->getVirtualAddress() : NULL;
++						}
++						if (fFlipVA[0] == NULL || fFlipVA[1] == NULL) {
++							OSSafeReleaseNULL(fFlipMap[0]);
++							OSSafeReleaseNULL(fFlipMap[1]);
++							fFlipVA[0] = fFlipVA[1] = NULL;
++						}
++					}
+ 					fFadeOrig = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
+ 					fVig0 = rgb0;
+ 					fCtl0 = ctl0;
+@@ -572,8 +590,8 @@
+ 					sweet_console_show_hook = sweet_cons_show;
+ 					sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+ 		sweet_scanout_pool_init(fWidth, fHeight);
+-					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x)\n",
+-					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt);
++					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x wc=%u)\n",
++					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt, fFlipVA[0] ? 1u : 0u);
+ 				}
+ 			} else {
+ 				IOLog("UGG MDP5: RGB0 flip skipped (smmu=%#x rgb0_addr=%#x)\n",
+@@ -681,7 +699,7 @@
+ 				fb->fFadeStep = step + 1;
+ 			}
+ 			bool front = fb->fFlip[0] != NULL && fb->fScanPhys == fb->fFlipPhys[fb->fFlipIdx];
+-			const uint8_t *src = front ? (const uint8_t *)fb->fFlip[fb->fFlipIdx]->getBytesNoCopy() :
++			const uint8_t *src = front ? (fb->fFlipVA[fb->fFlipIdx] ? fb->fFlipVA[fb->fFlipIdx] : (const uint8_t *)fb->fFlip[fb->fFlipIdx]->getBytesNoCopy()) :
+ 			    fb->fLastVA ? fb->fLastVA :
+ 			    fb->fConsShown ?
+ 			    (const uint8_t *)fb->fCons->getBytesNoCopy() : (const uint8_t *)fb->fPixels;
+@@ -1311,7 +1329,11 @@
+ 	if (fVig0 == NULL || fCtl0 == NULL || fFlip[idx] == NULL) {
+ 		return;
+ 	}
+-	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
++	if (fFlipVA[idx] != NULL) {
++		__asm__ volatile("dsb sy" ::: "memory");
++	} else {
++		sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
++	}
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
+ 	fFlipIdx = idx;
+ }
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -78,6 +78,78 @@
+ 		}
+ 		IOLog("UGG CPU CLK: %s cmd=%#x cfg=%#x src=%u hid=%u pll(mode=%#x L=%u M=%u N=%u st=%#x) est=%uMHz\n",
+ 		    clocks[i].name, cmd, cfg, src, hid, mode, pll_l, pll_m, pll_n, st, mhz);
++		if (i == 1u && pll) {
++			int target_l = 0;
++			(void)PE_parse_boot_argn("ugg_c0_l", &target_l, sizeof(target_l));
++			if (target_l != 0 && (target_l < 52 || target_l > 63)) {
++				IOLog("UGG CPU CLK: c0 boost rejected ugg_c0_l=%d (safe range 52..63)\n", target_l);
++			} else if (target_l > (int)pll_l && src == 5u && hid == 1u &&
++			    (mode & 0x7u) == 0x7u && (st & 0x10000u) != 0u &&
++			    pll_m == 0u && pll_n == 1u) {
++				uint32_t orig_cfg = cfg, orig_l = pll_l;
++				uint32_t safe_cfg = (orig_cfg & ~0x71fu) | 0x403u; /* GPLL0 / 2 = 400 MHz */
++				*(volatile uint32_t *)(apcs + 0x54) = safe_cfg;
++				__builtin_arm_dsb(DSB_SY);
++				*(volatile uint32_t *)(apcs + 0x50) = 1u;
++				__builtin_arm_dsb(DSB_SY);
++				unsigned us_mux = 0;
++				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us_mux < 200u) {
++					delay(1);
++					us_mux++;
++				}
++				if ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u) {
++					IOLog("UGG CPU CLK: c0 boost mux-to-GPLL0 timeout\n");
++				} else {
++					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x1u; /* clear OUTCTRL */
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u; /* hold reset */
++					__builtin_arm_dsb(DSB_SY);
++					delay(10);
++					*(volatile uint32_t *)(pll + 0x04) = (uint32_t)target_l;
++					__builtin_arm_dsb(DSB_SY);
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u; /* BYPASSNL */
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u; /* RESET_N */
++					__builtin_arm_dsb(DSB_SY);
++					unsigned us_lock = 0;
++					while ((*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u && us_lock < 2000u) {
++						delay(1);
++						us_lock++;
++					}
++					bool locked = (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) != 0u;
++					if (!locked) {
++						*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
++						__builtin_arm_dsb(DSB_SY);
++						delay(10);
++						*(volatile uint32_t *)(pll + 0x04) = orig_l;
++						__builtin_arm_dsb(DSB_SY);
++						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
++						__builtin_arm_dsb(DSB_SY);
++						delay(5);
++						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
++						__builtin_arm_dsb(DSB_SY);
++						for (unsigned r = 0; r < 2000u && (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u; r++)
++							delay(1);
++					}
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x7u; /* OUTCTRL */
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(apcs + 0x54) = orig_cfg;
++					__builtin_arm_dsb(DSB_SY);
++					*(volatile uint32_t *)(apcs + 0x50) = 1u;
++					__builtin_arm_dsb(DSB_SY);
++					for (unsigned r = 0; r < 200u && (*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u; r++)
++						delay(1);
++					uint32_t n_l = *(volatile uint32_t *)(pll + 0x04);
++					uint32_t n_st = *(volatile uint32_t *)(pll + 0x1c);
++					uint32_t n_mhz = n_l * 19200u / 1000u;
++					IOLog("UGG CPU CLK: c0 boost %s L=%u->%u est=%uMHz st=%#x (%uus/%uus)\n",
++					    locked ? "OK" : "ROLLBACK", orig_l, n_l, n_mhz, n_st, us_mux, us_lock);
++				}
++			}
++		}
+ 		if (i == 2u) {
+ 			int cci_boost = 1;
+ 			(void)PE_parse_boot_argn("ugg_cci_boost", &cci_boost, sizeof(cci_boost));
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -1825,6 +1825,9 @@ sdhci_enumerate_card(void)
+ 	se.sec_count = sec_count;
+ 	printf("SANTONI SDHCI: enumeration: EXT_CSD SEC_COUNT %u "
+ 	    "(%llu MiB)\n", sec_count,
+ 	    (unsigned long long)((uint64_t)sec_count * SDHCI_BLOCK >> 20));
++	printf("SANTONI SDHCI: enumeration: EXT_CSD[196] DEVICE_TYPE=0x%02x "
++	    "VENDOR_SPEC_CAP0=0x%08x\n",
++	    *(const uint8_t *)(se.dma + DMA_BOUNCE + 196), hc_rd(0x11c));
+ 
+ 	printf("SANTONI SDHCI: enumeration: switch GCC to 25 MHz\n");
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5627,6 +5627,7 @@ ugg_exec_dyld_insert(struct image_params *imgp)
+ 	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 	bool is_store_daemon = store_req && (
+ 	    strcmp(exe, "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored") == 0 ||
+-	    strcmp(exe, "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored") == 0);
++	    strcmp(exe, "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored") == 0 ||
++	    strcmp(exe, "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd") == 0);
+ 	if (is_store_daemon) {
+ 		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/ugg-store/libugg.store.dylib";
