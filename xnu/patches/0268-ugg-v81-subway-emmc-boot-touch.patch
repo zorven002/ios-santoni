@@ -1,0 +1,688 @@
+Subject: [PATCH 0268] ugg v81: DI_PT_RECTLIST, 320MiB best-fit GPU pool, HS200 tuning, touch backoff, dual-bank vm_pages tail
+
+1. bsd/dev/santoni_gpu_raster.c: admit validated DI_PT_RECTLIST (prim=8) in ok_shape
+   so Unity Hidden/InternalClearMetal draws (SubwaySurf[266] op=0x38 info=0x888) pass.
+2. bsd/dev/santoni_gpu_graphics.{h,c} + iokit/Kernel/arm/SantoniGraphics.cpp: expand
+   wide GPU VA window from 256 MiB to 512 MiB (GVM_L2_FIRST=64, GVM_L3_PAGES=256),
+   raise max pool capacity to 384 MiB with RAM-aware runtime sizing (320 MiB on >=2.5 GiB,
+   160 MiB on <2.5 GiB, override via santonigpu_pool_mb=64..384), and switch >=64-page
+   allocations to best-fit to eliminate fragmentation OOM (10 MiB failing with 19.5 MiB free).
+3. bsd/dev/santoni_sdhci.c: send CMD5 awake before CMD13 at handoff; add tuned 200 MHz
+   HS200 (GPLL0/4, Grey-code CMD21 128B sweep, midpoint picker, EXT_CSD+CRC16 verify,
+   automatic 50 MHz HS rollback, opt-out santonisdhci_hs200=0); gate 60 ms PIO1050 bench
+   behind santonisdhci_bench=1; back off touch polling on NACK/bad data (fixes 197k NACK
+   storm on santoni and 1500 bad-data storm on ugg while preserving INT=0 instant wake).
+4. osfmk/vm/vm_resident.c: trim vm_page_array_ending_addr on dual-bank boots so
+   vm_free_delayed_pages() never calls ml_static_mfree() on a kernel_pmap-mapped tail page
+   (fixes 0x12e8f000 SWEET EARLY PANIC in pmap_assert_free).
+5. bsd/kern/kern_exit.c: suppress rv==0 critical exit panic log spam.
+
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -595,7 +595,8 @@
+         c->dispatches++;return true;
+     }
+     uint32_t prim=p[0]&63u,src_sel=(p[0]>>6u)&3u,idx_type=(p[0]>>10u)&3u;
+-    bool ok_shape=(op==0x38u && prim>=1u && prim<=6u &&
++    bool ok_prim=((prim>=1u && prim<=6u) || prim==8u); /* 8 = DI_PT_RECTLIST (Unity InternalClearMetal) */
++    bool ok_shape=(op==0x38u && ok_prim &&
+         (((n==3u || n==4u) && src_sel==2u) || (n==7u && src_sel==0u && idx_type<=2u)));
+     if(!ok_shape)return sgpu_raster_fail(c,RASTER_CONFIG,0,op,p[0]);
+     if(!sgpu_raster_target(c,false,0u) || !sgpu_raster_vertex(c,p,n) ||
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -23,11 +23,11 @@
+ /* Engineering guest-VA geometry derived from the programmed Santoni4K,
+  * 512-entry L3/2MiB L2 layout. Not a physical/TZ/DTS allocation. Retain
+  * the tested8MiB render aperture and all SGPU_RENDER_* limits unchanged. */
+-#define SGPU_GRAPHICS_WIDE_BYTES (256u*1024u*1024u)
++#define SGPU_GRAPHICS_WIDE_BYTES (512u*1024u*1024u)
+ #define SGPU_GRAPHICS_WIDE_VA 0x08000000u
+ #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
+ #define SGPU_GRAPHICS_PRIVATE_PAGES 1024u
+-#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (192u*1024u*1024u/SGPU_PAGE)
++#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (384u*1024u*1024u/SGPU_PAGE)
+ #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
+ #define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
+ #define SGPU_GRAPHICS_RO 1u
+@@ -108,6 +108,8 @@
+     bool (*idle)(void *);
+     uint64_t (*now_us)(void *);
+     void (*wait_us)(void *, uint32_t);
++    /* 0 preserves default SGPU_GRAPHICS_WIDE_PUBLIC_PAGES for legacy callers/tests. */
++    uint32_t public_pages;
+ };
+ struct sgpu_graphics {
+     struct sgpu_graphics_ops ops;
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -115,7 +115,9 @@
+     if (ops->fence(ops->ctx)) return false;
+     memset(c,0,sizeof(*c));c->ops=*ops;c->owner=owner;c->clients[0]=owner;c->client_count=1u;
+     c->va_base=base;c->va_pages=va_pages;
+-    c->physical_pages=wide?SGPU_GRAPHICS_MAX_PAGES:SGPU_GRAPHICS_PAGES;
++    uint32_t pub=ops->public_pages?ops->public_pages:SGPU_GRAPHICS_WIDE_PUBLIC_PAGES;
++    if (wide && (pub<SGPU_GRAPHICS_PAGES || pub>SGPU_GRAPHICS_WIDE_PUBLIC_PAGES)) return false;
++    c->physical_pages=wide?(pub+SGPU_GRAPHICS_PRIVATE_PAGES):SGPU_GRAPHICS_PAGES;
+     c->bo_bytes=wide?SGPU_GRAPHICS_WIDE_BO_BYTES:SGPU_RENDER_BO_BYTES;
+     c->next_handle=1;c->va_used[0]=2;c->initialized=true;
+     return true;
+@@ -144,6 +146,24 @@
+     }
+     return count;
+ }
++static uint32_t CLIENT_FN sgpu_graphics_run_best_fit(const uint8_t *used, uint32_t count,
++    uint32_t start, uint32_t pages)
++{
++    if (!pages || start>=count || pages>count-start) return count;
++    uint32_t best=count, best_len=count+1u, i=start;
++    while (i<=count-pages) {
++        while (i<count && used[i]) i++;
++        if (i>count-pages) break;
++        uint32_t run=0;
++        while (i+run<count && !used[i+run]) run++;
++        if (run>=pages && run<best_len) {
++            best=i; best_len=run;
++            if (run==pages) break;
++        }
++        i+=run;
++    }
++    return best;
++}
+ static bool CLIENT_FN sgpu_graphics_memory_valid(const struct sgpu_graphics *c,
+     const struct sgpu_graphics_memory *m, uint32_t pages)
+ {
+@@ -182,9 +202,13 @@
+     unsigned limit=private_ib?SGPU_GRAPHICS_SLOTS:SGPU_GRAPHICS_BOS;
+     while (slot<limit && c->bo[slot].live) slot++;
+     if (slot==limit) return sgpu_alloc_failure(c,SG_ALLOC_SLOT);
+-    bool small=(!private_ib && pages<256u);
+-    uint32_t first=sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1,small || private_ib);
+-    uint32_t physical=sgpu_graphics_run(c->physical_used,c->physical_pages,0,pages,small);
++    bool small=(!private_ib && pages<64u);
++    uint32_t first=(small || private_ib)
++        ? sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1,true)
++        : sgpu_graphics_run_best_fit(c->va_used,c->va_pages,1,pages+1);
++    uint32_t physical=small
++        ? sgpu_graphics_run(c->physical_used,c->physical_pages,0,pages,true)
++        : sgpu_graphics_run_best_fit(c->physical_used,c->physical_pages,0,pages);
+     if (first==c->va_pages) return sgpu_alloc_failure(c,SG_ALLOC_VA);
+     if (physical==c->physical_pages) return sgpu_alloc_failure(c,SG_ALLOC_PAGES);
+     struct sgpu_graphics_memory m={0};
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -256,7 +256,7 @@
+     uint32_t pages=bytes/SGPU_PAGE,first=p->pages,slot=SGPU_GRAPHICS_SLOTS;
+     if (pages>p->pages) return false;
+     for (uint32_t i=0;i<SGPU_GRAPHICS_SLOTS;i++) if (!gfx.leases[i].live) {slot=i;break;}
+-    if (!private_ib && pages<256u) {
++    if (!private_ib && pages<64u) {
+         uint32_t i=p->pages-pages;
+         for (;;) {
+             uint32_t j=pages;while (j>0 && !p->used[i+j-1]) j--;
+@@ -266,9 +266,16 @@
+             i-=step;
+         }
+     } else {
+-        for (uint32_t i=0;i<=p->pages-pages;i++) {
+-            uint32_t j=0;for (;j<pages && !p->used[i+j];j++) {}
+-            if (j==pages) {first=i;break;}i+=j;
++        uint32_t best_len=p->pages+1u,i=0;
++        while (i<=p->pages-pages) {
++            while (i<p->pages && p->used[i]) i++;
++            if (i>p->pages-pages) break;
++            uint32_t run=0;while (i+run<p->pages && !p->used[i+run]) run++;
++            if (run>=pages && run<best_len) {
++                first=i;best_len=run;
++                if (run==pages) break;
++            }
++            i+=run;
+         }
+     }
+     if (slot==SGPU_GRAPHICS_SLOTS || first==p->pages) return false;
+@@ -473,13 +480,21 @@
+         uint32_t profile=sgpu_graphics_hw_vm_profile();
+         bool pools=gfx.pools_ready;
+         if (!pools) {
+-            uint32_t public_pages=profile==SGPU_GRAPHICS_VM_WIDE?SGPU_GRAPHICS_WIDE_PUBLIC_PAGES:GFX_PUBLIC_PAGES;
++            uint64_t ram_mb=max_mem>>20;
++            int pool_mb=(ram_mb>=2560ull)?320:160;
++            (void)PE_parse_boot_argn("santonigpu_pool_mb",&pool_mb,sizeof(pool_mb));
++            if (pool_mb<64) pool_mb=64;
++            if (pool_mb>384) pool_mb=384;
++            uint32_t public_pages=profile==SGPU_GRAPHICS_VM_WIDE?(uint32_t)pool_mb*256u:GFX_PUBLIC_PAGES;
+             pools=profile<=SGPU_GRAPHICS_VM_WIDE && gfx_pool_init(&gfx.user,public_pages,true) && gfx_pool_init(&gfx.commands,GFX_PRIVATE_PAGES,false);
+             gfx.pools_ready=pools;
++            if (pools) IOLog("SANTONI GPU: pool ready %u MiB public (%u pages) + %u priv (ram=%llu MiB)\n",
++                public_pages/256u,public_pages,GFX_PRIVATE_PAGES,(unsigned long long)ram_mb);
+         }
+         if (pools) {
+             sgpu_graphics_hw_reset_fence();
+             sgpu_graphics_ops ops={};ops.fence_pa=sgpu_graphics_hw_fence_pa();ops.vm_profile=profile;
++            ops.public_pages=profile==SGPU_GRAPHICS_VM_WIDE?gfx.user.pages:0u;
+             gfx.policy.vm_profile=profile;
+             ops.ready=gfx_ready;ops.allocate=gfx_allocate;ops.release=gfx_release;ops.page_pa=gfx_page_pa;
+             ops.reserved_pa=gfx_reserved;ops.map=gfx_map;ops.unmap=gfx_unmap;ops.pte=gfx_pte;
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -248,13 +248,24 @@
+  * must follow DLL state: bypass if DLL is in reset/off, DLL output if locked.
+  */
+ #define CORE_DLL_CONFIG         0x100
++#define CORE_DLL_CONFIG_POR     0x6000642cu
+ #define CORE_DLL_STATUS         0x108
+ #define CORE_DLL_LOCK           0x00000080u     /* BIT(7) */
+ #define CORE_DLL_EN             0x00010000u     /* BIT(16) */
++#define CORE_CDR_EN             0x00020000u     /* BIT(17) */
+ #define CORE_CK_OUT_EN          0x00040000u     /* BIT(18) */
++#define CORE_CDR_EXT_EN         0x00080000u     /* BIT(19) */
++#define CORE_CDR_SELEXT_SHIFT   20u
++#define CORE_CDR_SELEXT_MASK    (0xfu << CORE_CDR_SELEXT_SHIFT)
++#define CORE_CMUX_PHASE_SHIFT   24u
++#define CORE_CMUX_PHASE_MASK    (0x7u << CORE_CMUX_PHASE_SHIFT)
+ #define CORE_DLL_PDN            0x20000000u     /* BIT(29) */
+ #define CORE_DLL_RST            0x40000000u     /* BIT(30) */
+ #define CORE_DLL_OFF            (CORE_DLL_RST | CORE_DLL_PDN)
++#define SDHCI_HC2_UHS_MASK      0x0007u
++#define SDHCI_HC2_UHS_SDR104    0x0003u
++#define EXT_CSD_CARD_TYPE_HS200 0x10u
++#define EXT_CSD_TIMING_HS200    2u
+ /* Legacy MCI window the bootloader drove (LK mmc.c MMC_BOOT_MCI_POWER/CLK). */
+ #define CORE_MCI_POWER          0x000
+ #define CORE_MCI_CLK            0x004
+@@ -308,10 +319,12 @@
+ 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
+ 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
+ 	{ "50 MHz",  0x00u, 0x00u, 0x00u, 0x011fu },
++	{ "200 MHz", 0x00u, 0x00u, 0x00u, 0x0107u },
+ };
+ #define SANTONI_GCC_RATE_400K   0
+ #define SANTONI_GCC_RATE_25M    1
+ #define SANTONI_GCC_RATE_50M    2
++#define SANTONI_GCC_RATE_200M   3
+ 
+ /*
+  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
+@@ -1645,21 +1658,9 @@
+ 	delay(1000);
+ 
+ 	/*
+-	 * First prove the inherited hand-off without resetting anything. If
+-	 * CMD13 answers, the feedback-clock fix is already validated; the
+-	 * card is in Transfer. CMD5 awake is still sent because LK may have
+-	 * deselected or slept it first.
++	 * Wake the card first: LK sleeps eMMC via CMD5 before handing off,
++	 * so issuing CMD13 first only triggers CMD13/CMD12 timeouts.
+ 	 */
+-	error = sdhci_send_status(SANTONI_CARD_RCA, &probe_r1);
+-	if (!error) {
+-		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 answered "
+-		    "before reset: R1 0x%08x (state %u)\n", probe_r1,
+-		    (probe_r1 >> 9) & 0xf);
+-	} else {
+-		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 failed "
+-		    "before reset (%d)\n", error);
+-	}
+-
+ 	error = sdhci_sleep_awake(SANTONI_CARD_RCA, &probe_r1);
+ 	if (!error) {
+ 		printf("SANTONI SDHCI: probe step 2: CMD5 awake RCA 2 "
+@@ -1675,6 +1676,16 @@
+ 			    "no answer on RCA 2 or 1\n");
+ 			(void)sdhci_reset_paths();
+ 		}
++	}
++
++	error = sdhci_send_status(SANTONI_CARD_RCA, &probe_r1);
++	if (!error) {
++		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 answered "
++		    "before reset: R1 0x%08x (state %u)\n", probe_r1,
++		    (probe_r1 >> 9) & 0xf);
++	} else {
++		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 failed "
++		    "before reset (%d)\n", error);
+ 	}
+ 
+ 	/*
+@@ -1921,6 +1932,308 @@
+  * width and timing; the host follows immediately after each CMD6 response.
+  * These are configuration writes to EXT_CSD, not user-data writes.
+  */
++/* Forward declaration (definition follows sdhci_enumerate_card). */
++static uint32_t santoni_crc32(const uint8_t *data, size_t len);
++
++/* JEDEC JESD84-B51 8-bit HS200 tuning pattern (CMD21, 128 bytes LE). */
++static const uint32_t sdhci_tuning_block_128[32] = {
++	0xff00ffffu, 0x0000ffffu, 0xccccffffu, 0xcccc33ccu,
++	0xcc3333ccu, 0xffffccccu, 0xffffeeffu, 0xffeeeeffu,
++	0xffddffffu, 0xddddffffu, 0xbbffffffu, 0xbbffffffu,
++	0xffffffbbu, 0xffffff77u, 0x77ff7777u, 0xffeeddbbu,
++	0x00ffffffu, 0x00ffffffu, 0xccffff00u, 0xcc33ccccu,
++	0x3333ccccu, 0xffccccccu, 0xffeeffffu, 0xeeeeffffu,
++	0xddffffffu, 0xddffffffu, 0xffffffddu, 0xffffffbbu,
++	0xffffbbbbu, 0xffff77ffu, 0xff7777ffu, 0xeeddbb77u,
++};
++static const uint8_t sdhci_grey_phase[16] = {
++	0x0u, 0x1u, 0x3u, 0x2u, 0x6u, 0x7u, 0x5u, 0x4u,
++	0xcu, 0xdu, 0xfu, 0xeu, 0xau, 0xbu, 0x9u, 0x8u,
++};
++
++static bool
++sdhci_dll_wait_lock(uint32_t max_us)
++{
++	for (uint32_t i = 0; i < max_us; i += 10u) {
++		if (hc_rd(CORE_DLL_STATUS) & CORE_DLL_LOCK) {
++			return true;
++		}
++		santoni_udelay(10);
++	}
++	return (hc_rd(CORE_DLL_STATUS) & CORE_DLL_LOCK) != 0;
++}
++
++static bool
++sdhci_dll_wait_ck_out(bool want_on, uint32_t max_us)
++{
++	for (uint32_t i = 0; i < max_us; i += 10u) {
++		bool on = (hc_rd(CORE_DLL_CONFIG) & CORE_CK_OUT_EN) != 0;
++		if (on == want_on) {
++			return true;
++		}
++		santoni_udelay(10);
++	}
++	return ((hc_rd(CORE_DLL_CONFIG) & CORE_CK_OUT_EN) != 0) == want_on;
++}
++
++static bool
++sdhci_dll_init_hs200(uint32_t mclk_freq)
++{
++	uint32_t cfg = (CORE_DLL_CONFIG_POR & ~CORE_CMUX_PHASE_MASK) |
++	    ((mclk_freq & 0x7u) << CORE_CMUX_PHASE_SHIFT);
++
++	hc_wr(CORE_DLL_CONFIG, cfg | CORE_DLL_RST | CORE_DLL_PDN);
++	santoni_udelay(10);
++	hc_wr(CORE_DLL_CONFIG, (cfg | CORE_DLL_RST) & ~CORE_DLL_PDN);
++	santoni_udelay(10);
++	hc_wr(CORE_DLL_CONFIG, cfg & ~(CORE_DLL_RST | CORE_DLL_PDN));
++	santoni_udelay(10);
++	hc_wr(CORE_DLL_CONFIG, (cfg & ~(CORE_DLL_RST | CORE_DLL_PDN)) | CORE_DLL_EN);
++	return sdhci_dll_wait_lock(5000u);
++}
++
++static bool
++sdhci_dll_set_phase(uint32_t phase, bool enable_cdr)
++{
++	uint32_t cfg = hc_rd(CORE_DLL_CONFIG);
++	cfg &= ~(CORE_CDR_EN | CORE_CK_OUT_EN);
++	hc_wr(CORE_DLL_CONFIG, cfg);
++	if (!sdhci_dll_wait_ck_out(false, 2000u)) {
++		return false;
++	}
++	cfg |= CORE_CDR_EXT_EN | CORE_DLL_EN;
++	cfg &= ~CORE_CDR_SELEXT_MASK;
++	cfg |= ((uint32_t)sdhci_grey_phase[phase & 0xfu] << CORE_CDR_SELEXT_SHIFT);
++	hc_wr(CORE_DLL_CONFIG, cfg);
++	santoni_udelay(10);
++	cfg |= CORE_CK_OUT_EN | (enable_cdr ? CORE_CDR_EN : 0u);
++	hc_wr(CORE_DLL_CONFIG, cfg);
++	if (!sdhci_dll_wait_ck_out(true, 2000u)) {
++		return false;
++	}
++	return sdhci_dll_wait_lock(5000u);
++}
++
++static int
++sdhci_find_best_phase(uint16_t pass_mask, uint32_t *out_run)
++{
++	uint32_t best_start = 0, best_len = 0;
++
++	if (pass_mask == 0xffffu) {
++		if (out_run) *out_run = 16u;
++		return 7;
++	}
++	for (uint32_t s = 0; s < 16u; s++) {
++		if (!((pass_mask >> s) & 1u)) continue;
++		if ((pass_mask >> ((s + 15u) & 15u)) & 1u) continue;
++		uint32_t len = 0;
++		while (len < 16u && ((pass_mask >> ((s + len) & 15u)) & 1u)) {
++			len++;
++		}
++		if (len > best_len) {
++			best_len = len;
++			best_start = s;
++		}
++	}
++	if (out_run) *out_run = best_len;
++	if (best_len < 2u) {
++		return -1;
++	}
++	return (int)((best_start + best_len / 2u) & 15u);
++}
++
++static int
++sdhci_read_tuning_128(uint32_t out[32])
++{
++	uint64_t deadline;
++	int err;
++
++	err = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT,
++	    20ull * NSEC_PER_MSEC);
++	if (err) {
++		return EBUSY;
++	}
++	hc_wr16(SDHCI_BLOCK_SIZE, (uint16_t)SDHCI_MAKE_BLKSZ(0, 128));
++	hc_wr16(SDHCI_BLOCK_COUNT, 1);
++	err = sdhci_cmd(21, 0, SDHCI_TRNS_READ,
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
++	    SDHCI_CMD_DATA, NULL);
++	if (err) {
++		(void)sdhci_reset_paths();
++		return err;
++	}
++	nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		uint32_t st = hc_rd(SDHCI_INT_STATUS);
++		if (st & SDHCI_INT_ERR) {
++			hc_wr(SDHCI_INT_STATUS, st);
++			(void)sdhci_reset_paths();
++			return EIO;
++		}
++		if (st & SDHCI_INT_BRR) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_BRR);
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			(void)sdhci_reset_paths();
++			return ETIMEDOUT;
++		}
++		santoni_udelay(5);
++	}
++	for (uint32_t i = 0; i < 32u; i++) {
++		out[i] = hc_rd(SDHCI_BUFFER);
++	}
++	nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		uint32_t st = hc_rd(SDHCI_INT_STATUS);
++		if (st & SDHCI_INT_ERR) {
++			hc_wr(SDHCI_INT_STATUS, st);
++			(void)sdhci_reset_paths();
++			return EIO;
++		}
++		if (st & SDHCI_INT_TC) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
++			return 0;
++		}
++		if (mach_absolute_time() > deadline) {
++			(void)sdhci_reset_paths();
++			return ETIMEDOUT;
++		}
++		santoni_udelay(5);
++	}
++}
++
++static void
++sdhci_rollback_to_50m(void)
++{
++	uint32_t r1 = 0;
++
++	(void)sdhci_reset_paths();
++	hc_wr(CORE_DLL_CONFIG, CORE_DLL_OFF);
++	hc_wr16(SDHCI_HOST_CONTROL2, 0);
++	hc_wr(CORE_VENDOR_SPEC, CORE_VENDOR_SPEC_BOARD_VAL);
++	(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
++	sdhci_clock_output();
++	(void)sdhci_cmd(6,
++	    (EXT_CSD_WRITE_BYTE << 24) | (EXT_CSD_HS_TIMING << 16) |
++	    (EXT_CSD_TIMING_HS << 8) | EXT_CSD_CMD_SET_NORMAL,
++	    0, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
++	    NULL);
++	(void)sdhci_wait_card_ready(se.rca, "HS_TIMING=1 rollback");
++	if (sdhci_send_status(se.rca, &r1) != 0) {
++		(void)sdhci_reset_paths();
++		(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++		sdhci_clock_output();
++	}
++}
++
++static bool
++sdhci_try_hs200(uint8_t dev_type)
++{
++	int want_hs200 = 1;
++	(void)PE_parse_boot_argn("santonisdhci_hs200", &want_hs200, sizeof(want_hs200));
++	if (want_hs200 == 0 || (dev_type & EXT_CSD_CARD_TYPE_HS200) == 0 ||
++	    se.sec_count < 16u) {
++		return false;
++	}
++
++	uint32_t ref512[SDHCI_BLOCK / 4];
++	uint32_t tmp512[SDHCI_BLOCK / 4];
++	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
++	if (sdhci_read_pio(17, 1, 1, ref512) != 0 ||
++	    sdhci_read_pio(18, 0, 16, bounce) != 0) {
++		return false;
++	}
++	uint32_t crc_ref16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
++
++	int err = sdhci_cmd(6,
++	    (EXT_CSD_WRITE_BYTE << 24) | (EXT_CSD_HS_TIMING << 16) |
++	    (EXT_CSD_TIMING_HS200 << 8) | EXT_CSD_CMD_SET_NORMAL,
++	    0, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
++	    NULL);
++	if (err) {
++		printf("SANTONI SDHCI: HS200 CMD6 failed (%d); staying at 50 MHz\n", err);
++		return false;
++	}
++	err = sdhci_wait_card_ready(se.rca, "HS_TIMING=2");
++	if (err) {
++		printf("SANTONI SDHCI: HS200 wait ready failed (%d); rolling back to 50 MHz\n", err);
++		sdhci_rollback_to_50m();
++		return false;
++	}
++
++	uint16_t hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
++	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((hc2 & ~SDHCI_HC2_UHS_MASK) | SDHCI_HC2_UHS_SDR104));
++	uint32_t vs = CORE_VENDOR_SPEC_BOARD_VAL &
++	    ~(CORE_HC_SELECT_IN_EN | CORE_HC_SELECT_IN_MASK);
++	hc_wr(CORE_VENDOR_SPEC, vs);
++
++	if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_200M]) != 0) {
++		sdhci_rollback_to_50m();
++		return false;
++	}
++	sdhci_clock_output();
++
++	if (!sdhci_dll_init_hs200(7u)) {
++		printf("SANTONI SDHCI: HS200 DLL lock failed (st=0x%08x); rolling back to 50 MHz\n",
++		    hc_rd(CORE_DLL_STATUS));
++		sdhci_rollback_to_50m();
++		return false;
++	}
++
++	uint16_t pass_mask = 0;
++	for (uint32_t p = 0; p < 16u; p++) {
++		uint32_t blk[32];
++		if (sdhci_dll_set_phase(p, false) &&
++		    sdhci_read_tuning_128(blk) == 0 &&
++		    memcmp(blk, sdhci_tuning_block_128, sizeof(blk)) == 0) {
++			pass_mask |= (uint16_t)(1u << p);
++		}
++	}
++
++	uint32_t run_len = 0;
++	int best = sdhci_find_best_phase(pass_mask, &run_len);
++	if (best < 0 || !sdhci_dll_set_phase((uint32_t)best, true)) {
++		printf("SANTONI SDHCI: HS200 tuning failed (mask=0x%04x run=%u); rolling back to 50 MHz\n",
++		    pass_mask, run_len);
++		sdhci_rollback_to_50m();
++		return false;
++	}
++
++	uint32_t r1 = 0, sec_200 = 0;
++	uint8_t hs_200 = 0;
++	bool ok = false;
++	if (sdhci_send_status(se.rca, &r1) == 0 &&
++	    (r1 & SDHCI_R1_STATE_MASK) == (SDHCI_R1_STATE_TRAN << 9)) {
++		dma_sync(SDHCI_BLOCK, TRUE);
++		if (sdhci_read_pio(8, 0, 1, bounce) == 0) {
++			dma_sync(SDHCI_BLOCK, TRUE);
++			memcpy(&sec_200, bounce + 212, 4);
++			hs_200 = bounce[185];
++			if (sec_200 == se.sec_count && hs_200 == EXT_CSD_TIMING_HS200 &&
++			    sdhci_read_pio(17, 1, 1, tmp512) == 0 &&
++			    memcmp(tmp512, ref512, SDHCI_BLOCK) == 0 &&
++			    sdhci_read_pio(18, 0, 16, bounce) == 0 &&
++			    santoni_crc32(bounce, 16u * SDHCI_BLOCK) == crc_ref16) {
++				ok = true;
++			}
++		}
++	}
++	if (!ok) {
++		printf("SANTONI SDHCI: HS200 verify failed (mask=0x%04x phase=%d r1=0x%08x sec=%u hs=%u); rolling back to 50 MHz\n",
++		    pass_mask, best, r1, sec_200, hs_200);
++		sdhci_rollback_to_50m();
++		return false;
++	}
++
++	printf("SANTONI SDHCI: HS200 tuned OK (200 MHz, mask=0x%04x phase=%d grey=0x%x run=%u dll_st=0x%08x)\n",
++	    pass_mask, best, (unsigned)sdhci_grey_phase[best], run_len,
++	    hc_rd(CORE_DLL_STATUS));
++	return true;
++}
++
+ static int
+ sdhci_enumerate_card(void)
+ {
+@@ -2074,9 +2387,15 @@
+ 		}
+ 	}
+ 
++	bool at_hs200 = false;
++	if (at_50m) {
++		uint8_t dev_type = *(const uint8_t *)(se.dma + DMA_BOUNCE + 196);
++		at_hs200 = sdhci_try_hs200(dev_type);
++	}
+ 	se.enumerated = true;
+-	printf("SANTONI SDHCI: enumeration complete: %s, 8-bit, "
+-	    "high-speed\n", at_50m ? "50 MHz" : "25 MHz");
++	printf("SANTONI SDHCI: enumeration complete: %s, 8-bit, %s\n",
++	    at_hs200 ? "200 MHz" : (at_50m ? "50 MHz" : "25 MHz"),
++	    at_hs200 ? "HS200" : "high-speed");
+ 	return 0;
+ }
+ 
+@@ -2431,7 +2750,7 @@
+ static void
+ sdhci_probe_adma(void)
+ {
+-	int want_dma = 1, want_wr = 1;
++	int want_dma = 1, want_wr = 1, want_bench = 0;
+ 	uint32_t caps = hc_rd(SDHCI_CAPABILITIES);
+ 	uint32_t ref512[SDHCI_BLOCK / 4];
+ 	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
+@@ -2446,6 +2765,7 @@
+ 	se.dma_mode = 0;
+ 	(void)PE_parse_boot_argn("santonisdhci_dma", &want_dma, sizeof(want_dma));
+ 	(void)PE_parse_boot_argn("santonisdhci_dma_wr", &want_wr, sizeof(want_wr));
++	(void)PE_parse_boot_argn("santonisdhci_bench", &want_bench, sizeof(want_bench));
+ 	if (want_dma == 0) {
+ 		printf("SANTONI SDHCI: ADMA2 disabled by boot-arg\n");
+ 		return;
+@@ -2472,14 +2792,17 @@
+ 	}
+ 	crc_pio16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
+ 
+-	t0 = mach_absolute_time();
+-	err = sdhci_read_pio(18, 0, 1050, bounce);
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_pio_ns);
+-	if (err) {
+-		printf("SANTONI SDHCI: ADMA2 probe PIO1050 failed (%d)\n", err);
+-		return;
+-	}
+-	crc_pio_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++	crc_pio_big = 0;
++	if (want_bench != 0) {
++		t0 = mach_absolute_time();
++		err = sdhci_read_pio(18, 0, 1050, bounce);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_pio_ns);
++		if (err) {
++			printf("SANTONI SDHCI: ADMA2 probe PIO1050 failed (%d)\n", err);
++			return;
++		}
++		crc_pio_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++	}
+ 
+ 	for (int m = 0; m < nmodes; m++) {
+ 		uint8_t mode = modes[m];
+@@ -2516,7 +2839,7 @@
+ 			continue;
+ 		}
+ 		crc_dma_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
+-		if (crc_dma_big != crc_pio_big) {
++		if (want_bench != 0 && crc_dma_big != crc_pio_big) {
+ 			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 1050-blk CRC mismatch "
+ 			    "(0x%08x vs 0x%08x)\n", mode, crc_dma_big, crc_pio_big);
+ 			continue;
+@@ -5643,8 +5966,19 @@
+ 		bool touching = false;
+ 		for (int id = 0; id < 10; id++) touching |= active[id];
+ 		tick++;
+-		if (santoni_gt9xx_addr || tlmm_gpio_get(tlmm, PIN_TOUCH_INT) == 0 ||
+-		    touching || (tick % 5) == 0) {
++		bool int_low = (tlmm_gpio_get(tlmm, PIN_TOUCH_INT) == 0);
++		bool poll_now = false;
++		if (santoni_gt9xx_addr) {
++			poll_now = int_low || touching ||
++			    (last_rc >= 0 ? (tick % 20) == 0 : (tick % 100) == 0);
++		} else if (last_rc == -1) {
++			poll_now = touching || (tick % 100) == 0;
++		} else if (last_rc < 0) {
++			poll_now = int_low || touching || (tick % 100) == 0;
++		} else {
++			poll_now = int_low || touching || (tick % 50) == 0;
++		}
++		if (poll_now) {
+ 			struct santoni_touch_point pts[10];
+ 			int npts = santoni_gt9xx_addr
+ 			    ? santoni_gt9xx_read_points(tlmm, pts, 10)
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1666,9 +1666,11 @@
+ static bool
+ proc_should_trigger_panic(proc_t p, int rv)
+ {
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	if (p != initproc) {
+-		printf("SANTONI: suppressing critical exit panic for %s[%d] (rv=0x%x)\n",
+-		    p->p_comm, proc_getpid(p), rv);
++		if (rv != 0) {
++			printf("SANTONI: suppressing critical exit panic for %s[%d] (rv=0x%x)\n",
++			    p->p_comm, proc_getpid(p), rv);
++		}
+ 		return false;
+ 	}
+ #endif
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1597,6 +1597,14 @@ pmap_startup(
+ 	}
+ 	vm_pages_count = i;
+ 	vm_page_pages = actual_pages_count; /* used to report to user space */
++	if (vm_pages_count > actual_pages_count) {
++		vm_offset_t _tail_va = round_page((vm_offset_t)&vm_pages[vm_pages_count]);
++		if (_tail_va < (vm_offset_t)vm_page_array_ending_addr) {
++			printf("SANTONI VM: retaining %lu bytes of vm_pages[] tail (avoids pmap_assert_free)\n",
++			    (unsigned long)((vm_offset_t)vm_page_array_ending_addr - _tail_va));
++			vm_page_array_ending_addr = (vm_page_t)_tail_va;
++		}
++	}
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {
