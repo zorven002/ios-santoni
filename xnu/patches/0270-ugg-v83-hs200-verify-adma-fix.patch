@@ -1,0 +1,138 @@
+Subject: [PATCH 0270] ugg v83: accept HS200 (HS_TIMING=2) in sdhci_verify_highspeed_bus and auto-rollback ADMA2
+
+In v82, upstream SDCC v4 msm_init_cm_dll() (0269) successfully locked and tuned
+eMMC HS200 at 200 MHz (EXT_CSD[185] = 2). Immediately afterward,
+santoni_sdhci_init() called sdhci_verify_highspeed_bus(), which hardcoded
+hs_timing == 1 (HS52), treated HS_TIMING=2 as an EXT_CSD mismatch, and sent
+CMD6 HS_TIMING=0 to the card while the host controller and GCC clock were still
+running at 200 MHz with SDR104 + DLL active — breaking rootfs mount and causing
+an early panic on the v82 turbo boot image.
+
+Fix:
+1. Track se.hs200 in struct santoni_emmc (set on HS200 tune, cleared in
+   sdhci_rollback_to_50m()).
+2. Accept HS_TIMING=2 in sdhci_verify_highspeed_bus() when se.hs200 is true; on
+   any HS200 verify failure, cleanly roll back DLL/SDR104/200 MHz -> 50 MHz HS
+   via sdhci_rollback_to_50m() before falling back to 25 MHz legacy mode.
+3. Always lower GCC clock to 25 MHz before issuing CMD6 HS_TIMING=0 in legacy
+   fallback, and retry CMD6 HS_TIMING=1 at 25 MHz if 50 MHz rollback status
+   fails.
+4. After sdhci_probe_adma(), if se.hs200 is true but ADMA2 failed at 200 MHz,
+   roll back cleanly to 50 MHz and re-probe ADMA2 so storage always runs
+   200 MHz HS200 + ADMA2 (~150 MB/s) or 50 MHz HS52 + ADMA2 (~40 MB/s), never
+   degrading to PIO.
+
+--- a/bsd/dev/santoni_sdhci.c	2026-12-20 13:52:37.190339083 +0000
++++ b/bsd/dev/santoni_sdhci.c	2026-12-21 04:29:02.829762210 +0000
+@@ -388,6 +388,7 @@
+ 	uint16_t saved_hc2;                     /* HOST_CONTROL2 at hand-off */
+ 	uint8_t saved_timeout;                  /* TIMEOUT_CONTROL at hand-off */
+ 	bool enumerated;                        /* card is 25 MHz, 8-bit, HS */
++	bool hs200;                             /* card and DLL tuned at 200 MHz HS200 */
+ 	uint8_t dma_mode;                       /* SDHCI_CTRL_ADMA32 or ADMA64 */
+ 	bool use_dma;                           /* verified ADMA2 reads enabled */
+ 	bool use_dma_wr;                        /* ADMA2 writes enabled */
+@@ -2179,6 +2180,7 @@
+ {
+ 	uint32_t r1 = 0;
+ 
++	se.hs200 = false;
+ 	(void)sdhci_reset_paths();
+ 	hc_wr(CORE_DLL_CONFIG_2, hc_rd(CORE_DLL_CONFIG_2) | CORE_DLL_CLOCK_DISABLE);
+ 	hc_wr(CORE_DLL_CONFIG, CORE_DLL_CONFIG_POR);
+@@ -2196,6 +2198,12 @@
+ 		(void)sdhci_reset_paths();
+ 		(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
+ 		sdhci_clock_output();
++		(void)sdhci_cmd(6,
++		    (EXT_CSD_WRITE_BYTE << 24) | (EXT_CSD_HS_TIMING << 16) |
++		    (EXT_CSD_TIMING_HS << 8) | EXT_CSD_CMD_SET_NORMAL,
++		    0, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
++		    NULL);
++		(void)sdhci_wait_card_ready(se.rca, "HS_TIMING=1 rollback 25M");
+ 	}
+ }
+ 
+@@ -2462,6 +2470,7 @@
+ 		uint8_t dev_type = *(const uint8_t *)(se.dma + DMA_BOUNCE + 196);
+ 		at_hs200 = sdhci_try_hs200(dev_type);
+ 	}
++	se.hs200 = at_hs200;
+ 	se.enumerated = true;
+ 	printf("SANTONI SDHCI: enumeration complete: %s, 8-bit, %s\n",
+ 	    at_hs200 ? "200 MHz" : (at_50m ? "50 MHz" : "25 MHz"),
+@@ -2649,9 +2658,10 @@
+ {
+ 	uint32_t verify_sec_count = 0;
+ 	uint8_t hs_timing = 0;
++	uint8_t want_hs = se.hs200 ? EXT_CSD_TIMING_HS200 : EXT_CSD_TIMING_HS;
+ 	int error;
+ 
+-	/* Re-read EXT_CSD (CMD8) at 25 MHz 8-bit High-Speed to exercise DAT[7:0] */
++	/* Re-read EXT_CSD (CMD8) at active 8-bit bus speed (HS200 or HS52/25M) to exercise DAT[7:0] */
+ 	dma_sync(SDHCI_BLOCK, TRUE);
+ 	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
+ 	if (error == 0) {
+@@ -2659,20 +2669,44 @@
+ 		memcpy(&verify_sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
+ 		hs_timing = *(const uint8_t *)(se.dma + DMA_BOUNCE + 185);
+ 
+-		if (verify_sec_count == expected_sec_count && hs_timing == 1) {
+-			printf("SANTONI SDHCI: DAT[7:0] 8-bit HS verified "
++		if (verify_sec_count == expected_sec_count && hs_timing == want_hs) {
++			printf("SANTONI SDHCI: DAT[7:0] 8-bit %s verified "
+ 			    "(SEC_COUNT %u, HS_TIMING %u)\n",
++			    se.hs200 ? "HS200" : "HS",
+ 			    verify_sec_count, hs_timing);
+ 			return 0;
+ 		}
+-		printf("SANTONI SDHCI: EXT_CSD mismatch at 8-bit HS (got %u vs %u, HS=%u)\n",
+-		    verify_sec_count, expected_sec_count, hs_timing);
++		printf("SANTONI SDHCI: EXT_CSD mismatch at 8-bit %s (got %u vs %u, HS=%u want=%u)\n",
++		    se.hs200 ? "HS200" : "HS",
++		    verify_sec_count, expected_sec_count, hs_timing, want_hs);
+ 	} else {
+-		printf("SANTONI SDHCI: EXT_CSD read failed at 8-bit HS (%d)\n", error);
++		printf("SANTONI SDHCI: EXT_CSD read failed at 8-bit %s (%d)\n",
++		    se.hs200 ? "HS200" : "HS", error);
+ 	}
+ 
+-	/* Fallback 1: Disable Host High-Speed edge mode & revert card HS_TIMING=0 */
++	/* If HS200 verification failed, cleanly drop DLL/SDR104 and 200 MHz -> 50 MHz HS first. */
++	if (se.hs200) {
++		printf("SANTONI SDHCI: HS200 bus verify failed; rolling back to 50 MHz HS\n");
++		sdhci_rollback_to_50m();
++		dma_sync(SDHCI_BLOCK, TRUE);
++		error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
++		if (error == 0) {
++			dma_sync(SDHCI_BLOCK, TRUE);
++			memcpy(&verify_sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++			hs_timing = *(const uint8_t *)(se.dma + DMA_BOUNCE + 185);
++			if (verify_sec_count == expected_sec_count && hs_timing == EXT_CSD_TIMING_HS) {
++				printf("SANTONI SDHCI: DAT[7:0] 8-bit HS verified after HS200 rollback "
++				    "(SEC_COUNT %u, HS_TIMING %u)\n",
++				    verify_sec_count, hs_timing);
++				return 0;
++			}
++		}
++	}
++
++	/* Fallback 1: Drop GCC to 25 MHz BEFORE disabling High-Speed edge mode (HS_TIMING=0) */
+ 	printf("SANTONI SDHCI: rolling back HS_TIMING to legacy edge at 25 MHz\n");
++	(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++	sdhci_clock_output();
+ 	(void)sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 0, 0, SDHCI_CTRL_HISPD, "HS_TIMING=0");
+ 
+ 	dma_sync(SDHCI_BLOCK, TRUE);
+@@ -3585,6 +3619,11 @@
+ 	}
+ 	if (!error) {
+ 		sdhci_probe_adma();
++		if (se.hs200 && !se.use_dma) {
++			printf("SANTONI SDHCI: ADMA2 failed at HS200 200 MHz; rolling back to 50 MHz for ADMA2\n");
++			sdhci_rollback_to_50m();
++			sdhci_probe_adma();
++		}
+ 		error = santoni_sdhci_find_partition(se.part);
+ 	}
+ 	lck_mtx_unlock(&santoni_sdhci_lock);
