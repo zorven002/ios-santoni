@@ -1,0 +1,133 @@
+diff --git a/bsd/dev/santoni_gpu.c b/bsd/dev/santoni_gpu.c
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -193,6 +193,14 @@
+ {
+     uint32_t enabled = 0;
+     (void)PE_parse_boot_argn("santonigpu_user_exec", &enabled, sizeof(enabled));
++    /* Keep trace output, device readiness and real polling deadlines. Only
++     * skip the six log holds for the explicit compositor configuration. */
++    if (mode == 3 && enabled == 0) {
++        uint32_t renderer = 0, trace_pause = 0;
++        (void)PE_parse_boot_argn("santonigpu_renderer", &renderer, sizeof(renderer));
++        (void)PE_parse_boot_argn("santonigpu_trace_pause", &trace_pause, sizeof(trace_pause));
++        if (renderer == 1 && trace_pause == 0) return false;
++    }
+     return mode != 3 || enabled != 1 ||
+         !santoni_gpu_user_launch_options_ok(mode) ||
+         !santoni_gpu_user_launch_worker_ready(mode) ||
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -53,7 +53,7 @@
+     task_t owner;
+     bool claimed,pools_ready,raster_enabled,gles_enabled,renderer_enabled,metal_enabled;
+     bool ci_enabled;
+-    unsigned renderer_clients; /* protected by gfx.lock */
++    unsigned renderer_clients,open_clients; /* protected by gfx.lock */
+     uint32_t generation;       /* bumped on GPU recovery to invalidate stale clients */
+     gfx_pool user,commands;
+     gfx_lease leases[SGPU_GRAPHICS_SLOTS];
+@@ -300,6 +300,15 @@
+     for (uint32_t i=0;i<l->pages;i++) l->pool->used[l->first+i]=0;
+     *l={};
+ }
++/* Only the last detached connection can leave a recoverable claim.
++ * A quarantined core retains its own slots, so count connections separately.
++ * All paths here hold gfx.lock. Observers never own any GPU mappings. */
++static bool __attribute__((noinline)) gfx_can_reopen_locked(void)
++{
++    return gfx.claimed && !gfx.owner && !gfx.renderer_clients && !gfx.open_clients &&
++        (gfx.core.quarantined || gfx.core.closed || !sgpu_graphics_hw_ready()) &&
++        santoni_gpu_graphics_worker_ready() && gfx.pools_ready && sgpu_graphics_hw_recoverable();
++}
+ static void __attribute__((noinline)) gfx_reset_all_leases_locked(void)
+ {
+     for (uint32_t i=0;i<SGPU_GRAPHICS_SLOTS;i++) {
+@@ -420,10 +429,11 @@
+         for (uint32_t i=0;i<gfx.core.submit_nb && i<16;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[gfx.core.submit_slots[i]];
+             if (!b->live) continue;
+-            uint64_t va=b->gpu_va,end=va+(uint64_t)b->pages*SGPU_PAGE;
++            uint64_t va=(uint64_t)gfx.core.va_base+(uint64_t)b->first*SGPU_PAGE;
++            uint64_t end=va+(uint64_t)b->pages*SGPU_PAGE;
+             if ((far>=va && far<end+0x100000ull) || (va>=far && va-far<0x100000ull)) {
+                 IOLog("SANTONI GPU: FAULT BO h=%u va=0x%x..0x%llx bytes=%u imp=%u flags=%u\n",
+-                    b->handle,b->gpu_va,(unsigned long long)end,b->bytes,(unsigned)b->imported,b->flags);
++                    b->handle,(unsigned)va,(unsigned long long)end,b->bytes,(unsigned)b->imported,b->flags);
+             }
+         }
+     }
+@@ -509,9 +519,7 @@
+         IOLockUnlock(gfx.lock);
+         return false;
+     }
+-    if (renderer && gfx.claimed &&
+-        (gfx.core.quarantined || gfx.core.closed || !sgpu_graphics_hw_ready()) &&
+-        santoni_gpu_graphics_worker_ready() && gfx.pools_ready && sgpu_graphics_hw_recoverable()) {
++    if (renderer && gfx_can_reopen_locked()) {
+         IOLog("SANTONI GPU: renderer recovery requested (err=%u quar=%u closed=%u hw_ready=%u gen=%u)\n",
+             gfx.core.error,(unsigned)gfx.core.quarantined,(unsigned)gfx.core.closed,
+             (unsigned)sgpu_graphics_hw_ready(),gfx.generation);
+@@ -523,6 +531,8 @@
+             IOLog("SANTONI GPU: renderer recovery OK (gen=%u)\n",gfx.generation);
+         } else {
+             IOLog("SANTONI GPU: renderer recovery FAILED\n");
++            IOLockUnlock(gfx.lock);
++            return false;
+         }
+     }
+     if (!gfx.claimed && santoni_gpu_graphics_worker_ready() && sgpu_graphics_hw_ready()) {
+@@ -559,7 +569,7 @@
+             }
+         }
+         if (!ok) {task_deallocate(gfx.owner);gfx.owner=nullptr;gfx.claimed=false;}
+-    } else if (gfx.claimed && gfx.metal_enabled && gfx.core.initialized && !gfx.core.closed && !gfx.core.quarantined) {
++    } else if (gfx.claimed && gfx.metal_enabled && gfx.core.initialized && !gfx.core.closed && !gfx.core.quarantined && sgpu_graphics_hw_ready()) {
+         ok=sgpu_graphics_add_client(&gfx.core,(uint64_t)(uintptr_t)owner);
+         if (ok) {
+             task_reference(owner);multi=true;
+@@ -569,6 +579,7 @@
+             }
+         }
+     }
++    if (ok) ++gfx.open_clients;
+     if (ok && renderer) ++gfx.renderer_clients;
+     if (ok) {fTask=owner;fGeneration=gfx.generation;fRenderer=renderer;fMultiClient=multi;fClosed=false;}
+     IOLockUnlock(gfx.lock);return ok;
+@@ -581,6 +592,7 @@
+         if(fObserver) {held=fTask;fTask=nullptr;}
+         else {
+             if (fGeneration==gfx.generation) {
++                if (gfx.open_clients) --gfx.open_clients;
+                 if (fRenderer && gfx.renderer_clients) --gfx.renderer_clients;
+                 bool clean=sgpu_graphics_close_client(&gfx.core,(uint64_t)(uintptr_t)fTask);
+                 if (fTask==gfx.owner) gfx.owner=nullptr;
+@@ -636,11 +648,15 @@
+         }
+         a->scalarOutput[0]=SGPU_GRAPHICS_UAPI_VERSION;
+         a->scalarOutput[1]=gfx.renderer_enabled && gfx.gles_enabled && gfx.raster_enabled;
+-        bool hw_avail=sgpu_graphics_hw_ready() || (gfx.pools_ready && sgpu_graphics_hw_recoverable());
++        /* A detached faulted renderer can acquire a fresh lease. The observer
++         * is read-only. Admission and the actual reset still occur under
++         * gfx.lock in the authenticated renderer open path. */
++        bool reopen=gfx_can_reopen_locked();
++        bool hw_avail=sgpu_graphics_hw_ready() || reopen;
+         a->scalarOutput[2]=santoni_gpu_graphics_worker_ready() && hw_avail &&
+             sgpu_graphics_hw_vm_profile()==SGPU_GRAPHICS_VM_WIDE;
+-        a->scalarOutput[3]=gfx.claimed;
+-        a->scalarOutput[4]=gfx.claimed && (gfx.core.closed || gfx.core.quarantined);
++        a->scalarOutput[3]=gfx.claimed && !reopen;
++        a->scalarOutput[4]=gfx.claimed && !reopen && (gfx.core.closed || gfx.core.quarantined);
+         IOLockUnlock(gfx.lock);return kIOReturnSuccess;
+     }
+     task_t owner_task=fTask;bool authorized=(fGeneration==gfx.generation && (fTask==gfx.owner || (fMultiClient && gfx.metal_enabled)));
+@@ -896,6 +912,8 @@
+         return kIOReturnSuccess;
+     }
+     case SG_GFX_CLOSE: {
++        if (gfx.open_clients) --gfx.open_clients;
++        if (fRenderer && gfx.renderer_clients) --gfx.renderer_clients;
+         bool clean=sgpu_graphics_close_client(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
+         task_t released=fTask;fTask=nullptr;
+         if (released==gfx.owner) gfx.owner=nullptr;
