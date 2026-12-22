@@ -1,0 +1,1025 @@
+Subject: [PATCH 0273] ugg/v85: opt-in slow-cluster secondary scheduling (small_cores=0|2) and zero-cost opt-in diagnostics
+
+1. osfmk/kern/sched.h + sched_clutch.c + sched_prim.c + osfmk/arm64/machine_routines.c:
+   - Add sched_slow_secondaries (boot-arg small_cores=0|1|2, default 0 for
+     safe A/B testing): pairs the 4 slower 1.09 GHz Cortex-A53 cores (Aff1=0)
+     1-to-1 behind the 4 faster 1.40 GHz Cortex-A53 cores (Aff1=1) inside the
+     proven single-pset flat clutch scheduler (0179), preferring fast cores and
+     migrating highest-priority work up whenever a fast core goes idle.
+2. Zero-cost opt-in (=0 default) bring-up diagnostics:
+   - bsd/dev/arm/systemcalls.c + bsd/kern/kern_exec.c: systrace=0/1/2 +
+     systrace_name=NAME syscall & exec failure tracer.
+   - iokit/Kernel/IOUserClient.cpp: regtrace=0/1/2 property lookup tracer and
+     iokit_miss=0/1 missing IOProviderClass logger (preserving 0049 sweet_iolog).
+   - osfmk/arm64/user_exception_trace.c + files.arm64 + exception.c + kern_sig.c:
+     opt-in fatal user exception tracer (systrace=1), SIGABRT backtrace
+     (systrace=1 or abort_trace=1), and periodic thread-stack / CPU-top sampler
+     (ustacks=NAME|top ustacks_at=SEC).
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..c58f459 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -36,6 +36,74 @@
+ #include <security/mac_framework.h>
+ #endif
+ 
++#include <kern/startup.h>
++
++/* Opt-in bring-up aid: systrace=1 logs failing BSD syscalls, systrace=2 all. */
++static TUNABLE(uint32_t, systrace_level, "systrace", 0);
++static TUNABLE_STR(systrace_name, MAXCOMLEN + 1, "systrace_name", "");
++extern const char *syscallnames[];
++
++static void __attribute__((noinline))
++systrace_report(struct proc *proc, unsigned short syscode, struct uthread *uthread, int error)
++{
++	static const unsigned short path_arg0[] = {
++		SYS_open, SYS_link, SYS_unlink, SYS_chdir, SYS_mknod, SYS_chmod, SYS_chown, SYS_access, SYS_readlink,
++		SYS_execve, SYS_chroot, SYS_rename, SYS_mkdir, SYS_rmdir, SYS_pathconf, SYS_getattrlist, SYS_setattrlist,
++		SYS_getxattr, SYS_listxattr, SYS_fsctl, SYS_stat64, SYS_lstat64, SYS_statfs64, SYS_open_nocancel,
++		SYS_open_dprotected_np, SYS_symlink, SYS_unmount, SYS_stat64_extended, SYS_lstat64_extended,
++	};
++	static const unsigned short path_arg1[] = {
++		SYS_mount, SYS_posix_spawn, SYS_openat, SYS_openat_nocancel, SYS_fstatat64, SYS_faccessat, SYS_readlinkat,
++		SYS_getattrlistat, SYS_mkdirat, SYS_unlinkat,
++	};
++	char path[160] = "";
++	char detail[112] = "";
++	size_t done;
++
++	if (systrace_level < 2 && (error == 0 || error == EJUSTRETURN || error == ERESTART)) {
++		return;
++	}
++	if (systrace_name[0] != 0 && strncmp(proc->p_comm, systrace_name, MAXCOMLEN) != 0) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(path_arg0) / sizeof(path_arg0[0]); i++) {
++		if (path_arg0[i] == syscode) {
++			(void)copyinstr((user_addr_t)uthread->uu_arg[0], path, sizeof(path), &done);
++		}
++	}
++	for (unsigned i = 0; i < sizeof(path_arg1) / sizeof(path_arg1[0]); i++) {
++		if (path_arg1[i] == syscode) {
++			(void)copyinstr((user_addr_t)uthread->uu_arg[1], path, sizeof(path), &done);
++		}
++	}
++	path[sizeof(path) - 1] = 0;
++	if (syscode == SYS___mac_syscall) {
++		char policy[32] = "";
++		(void)copyinstr((user_addr_t)uthread->uu_arg[0], policy, sizeof(policy), &done);
++		policy[sizeof(policy) - 1] = 0;
++		snprintf(detail, sizeof(detail), " policy \"%s\" request %lld", policy,
++		    (long long)uthread->uu_arg[1]);
++	} else if (syscode == SYS_sysctl) {
++		int mib[6];
++		unsigned count = (unsigned)uthread->uu_arg[1];
++		if (count > 6) {
++			count = 6;
++		}
++		if (count > 0 && copyin((user_addr_t)uthread->uu_arg[0], mib, count * sizeof(mib[0])) == 0) {
++			size_t used = (size_t)snprintf(detail, sizeof(detail), " mib");
++			for (unsigned i = 0; i < count && used + 12 < sizeof(detail); i++) {
++				used += (size_t)snprintf(detail + used, sizeof(detail) - used, " %d", mib[i]);
++			}
++		}
++	}
++	detail[sizeof(detail) - 1] = 0;
++	printf("systrace: %s[%d] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s%s%s%s = %d\n",
++	    proc->p_comm, proc_getpid(proc), syscallnames[syscode],
++	    (unsigned long long)uthread->uu_arg[0], (unsigned long long)uthread->uu_arg[1],
++	    (unsigned long long)uthread->uu_arg[2], (unsigned long long)uthread->uu_arg[3],
++	    path[0] ? " \"" : "", path, path[0] ? "\"" : "", detail, error);
++}
++
+ #if CONFIG_DTRACE
+ extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
+ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+@@ -181,6 +249,10 @@ unix_syscall(
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
++	if (__improbable(systrace_level != 0)) {
++		systrace_report(proc, syscode, uthread, error);
++	}
++
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6c718ef..8c6d5f1 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1157,6 +1157,8 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+  *		activators should not be given the opportunity to attempt
+  *		to activate the image.
+  */
++static TUNABLE(uint32_t, exec_trace, "systrace", 0);
++
+ static int
+ exec_mach_imgact(struct image_params *imgp)
+ {
+@@ -1315,6 +1317,9 @@ grade:
+ 	 * Actually load the image file we previously decided to load.
+ 	 */
+ 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
++	if (__improbable(lret != LOAD_SUCCESS && exec_trace != 0)) {
++		printf("exectrace: %s: load_machfile failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, lret);
++	}
+ 	if (lret != LOAD_SUCCESS) {
+ 		error = load_return_to_errno(lret);
+ 
+@@ -2197,6 +2202,9 @@ again:
+ 	}
+ 
+ 	error = exec_check_permissions(imgp);
++	if (__improbable(error != 0 && exec_trace != 0)) {
++		printf("exectrace: %s: exec_check_permissions failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, error);
++	}
+ 	if (error) {
+ 		goto bad;
+ 	}
+@@ -8077,6 +8085,11 @@ done:
+ 		}
+ 	}
+ 
++	if (__improbable(error != 0 && exec_trace != 0)) {
++		printf("exectrace: %s[%d]: process_signature failed: %d (csflags 0x%x, mac %d, cs_error %d)\n",
++		    p->p_comm, proc_getpid(p), error, imgp->ip_csflags, imgp->ip_mac_return,
++		    signature_failure_reason != OS_REASON_NULL);
++	}
+ 	if (0 == error) {
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 		santoni_remoted_platform_exec(p);
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index ca53f9b..eb801d4 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1099,6 +1099,12 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
+ 	thread_t target_act;
+ 	int error = 0;
+ 	int signum = uap->sig;
++#if defined(__arm64__)
++	if (__improbable(signum == SIGABRT)) {
++		extern void user_abort_trace(void);
++		user_abort_trace();
++	}
++#endif
+ 	struct uthread *uth;
+ 
+ 	target_act = (thread_t)port_name_to_thread(uap->thread_port,
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..c0f252b 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -30,6 +30,8 @@
+ #include <libkern/c++/OSSharedPtr.h>
+ #include <IOKit/IOKitServer.h>
+ #include <IOKit/IOKitKeysPrivate.h>
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IORegistryEntry.h>
+@@ -2654,6 +2656,45 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
+ }
+ #endif
+ 
++/* Zero-cost opt-in IOKit miss logger (boot-arg iokit_miss=1). */
++static TUNABLE(uint32_t, iokit_miss_enabled, "iokit_miss", 0);
++
++static void __attribute__((noinline))
++hakios_iokit_miss(OSDictionary *dict)
++{
++	static volatile UInt32 hits[256];
++
++	if (dict == NULL) {
++		return;
++	}
++	const OSString *service = OSDynamicCast(OSString, dict->getObject("IOProviderClass"));
++	if (service == NULL) {
++		return;
++	}
++	const char *name = service->getCStringNoCopy();
++	UInt32 hash = 2166136261u;
++	for (unsigned i = 0; name[i] != 0; i++) {
++		unsigned char c = (unsigned char)name[i];
++		if (i >= 72 || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++		    (c >= '0' && c <= '9') || c == '_')) {
++			return;
++		}
++		hash = (hash ^ c) * 16777619u;
++	}
++	if (hash == 0) {
++		hash = 1;
++	}
++	for (unsigned i = 0; i < 256; i++) {
++		if (hits[i] == hash) {
++			return;
++		}
++		if (hits[i] == 0 && OSCompareAndSwap(0, hash, &hits[i])) {
++			IOLog("iokit_miss: no service for class %s\n", name);
++			return;
++		}
++	}
++}
++
+ kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2675,6 +2716,9 @@ internal_io_service_get_matching_services(
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		OSIterator *found = IOService::getMatchingServices( dict );
++		if (__improbable(iokit_miss_enabled != 0) && found == NULL) {
++			hakios_iokit_miss(dict);
++		}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+@@ -2775,6 +2819,9 @@ internal_io_service_get_matching_service(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++		if (__improbable(iokit_miss_enabled != 0) && *service == NULL) {
++			hakios_iokit_miss(dict);
++		}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+@@ -3631,6 +3678,22 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ 	return obj;
+ }
+ 
++/* Zero-cost opt-in IORegistry property trace (regtrace=1 missing, regtrace=2 all). */
++static TUNABLE(uint32_t, regtrace_level, "regtrace", 0);
++
++static void __attribute__((noinline))
++regtrace_report(IORegistryEntry *entry, const char *property, bool found)
++{
++	char procname[32] = "?";
++
++	if (found && regtrace_level < 2) {
++		return;
++	}
++	proc_selfname(procname, sizeof(procname));
++	IOLog("regtrace: %s[%d] %s(%s).%s %s\n", procname, proc_selfpid(), entry->getName(),
++	    entry->getMetaClass()->getClassName(), property, found ? "found" : "MISSING");
++}
++
+ /* Routine io_registry_entry_get_property */
+ kern_return_t
+ is_io_registry_entry_get_property_bytes(
+@@ -3658,6 +3721,9 @@ is_io_registry_entry_get_property_bytes(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++	if (__improbable(regtrace_level != 0)) {
++		regtrace_report(entry, property_name, obj != NULL);
++	}
+ 	if (!obj) {
+ 		return kIOReturnNoResources;
+ 	}
+@@ -3726,6 +3792,9 @@ is_io_registry_entry_get_property(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++	if (__improbable(regtrace_level != 0)) {
++		regtrace_report(entry, property_name, obj != NULL);
++	}
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3774,6 +3843,9 @@ is_io_registry_entry_get_property_recursively(
+ 
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
++	if (__improbable(regtrace_level != 0)) {
++		regtrace_report(entry, property_name, obj != NULL);
++	}
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3968,6 +4040,7 @@ is_io_registry_entry_get_property_bin_buf(
+ 	}
+ 
+ 	err = kIOReturnNotFound;
++	IORegistryEntry *asked = entry;
+ 	if (gIORegistryEntryPropertyKeysKey == sym) {
+ 		obj = entry->copyPropertyKeys();
+ 	} else {
+@@ -4000,6 +4073,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 	}
+ 
+ 	sym->release();
++	if (__improbable(regtrace_level != 0)) {
++		regtrace_report(asked, property_name, obj != NULL);
++	}
+ 	if (!obj) {
+ 		return err;
+ 	}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5ed5933..6b29181 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -44,6 +44,7 @@
+ #include <kern/machine.h>
+ #include <kern/misc_protos.h>
+ #include <prng/random.h>
++#include <kern/sched.h>
+ #include <kern/startup.h>
+ #include <kern/thread.h>
+ #include <kern/timer_queue.h>
+@@ -940,6 +941,73 @@ ml_read_chip_revision(unsigned int *rev __unused)
+ #endif
+ }
+ 
++/*
++ * Opt-in slow-cluster secondary pairing inside single-pset flat clutch (0179):
++ *   small_cores=0 (default): all 8 A53 cores treated equally (v84 behavior)
++ *   small_cores=1: pair slower Aff1=0 (1.09 GHz) cores as stock SMT secondaries
++ *   small_cores=2: pair slower Aff1=0 (1.09 GHz) cores with sched_slow_secondaries=true
++ *                  so Aff1=1 (1.40 GHz) cores fill first and pull work up when idle.
++ */
++static uint32_t small_cores_apart = 0;
++static int ml_slow_core_partner[MAX_CPUS];
++
++static void
++ml_choose_slow_core_partners(void)
++{
++	bool taken[MAX_CPUS] = { false };
++
++	for (int i = 0; i < MAX_CPUS; i++) {
++		ml_slow_core_partner[i] = -1;
++	}
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = -1;
++
++		if (topology_info.cpus[i].l2_access_penalty == 0) {
++			continue;
++		}
++		/* Pick an untaken fast core; use boot core last if needed. */
++		for (int j = (int)topology_info.num_cpus - 1; j >= 0; j--) {
++			if (topology_info.cpus[j].l2_access_penalty != 0 || taken[j]) {
++				continue;
++			}
++			if (&topology_info.cpus[j] == topology_info.boot_cpu) {
++				if (partner < 0) {
++					partner = j;
++				}
++				continue;
++			}
++			partner = j;
++			break;
++		}
++		if (partner >= 0) {
++			taken[partner] = true;
++			ml_slow_core_partner[i] = partner;
++		}
++	}
++}
++
++static void
++ml_pair_slow_processors(int cpu_id)
++{
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = ml_slow_core_partner[i];
++		processor_t slow, fast;
++
++		if (partner < 0 || (i != cpu_id && partner != cpu_id)) {
++			continue;
++		}
++		slow = processor_array[i];
++		fast = processor_array[partner];
++		if (slow == PROCESSOR_NULL || fast == PROCESSOR_NULL || slow->processor_primary == fast) {
++			continue;
++		}
++		sched_slow_secondaries = (small_cores_apart >= 2);
++		processor_set_primary(slow, fast);
++		printf("cpu %d (phys id 0x%x) paired as slower core behind cpu %d (phys id 0x%x) [small_cores=%u]\n",
++		    i, topology_info.cpus[i].phys_id, partner, topology_info.cpus[partner].phys_id, small_cores_apart);
++	}
++}
++
+ void
+ ml_parse_cpu_topology(void)
+ {
+@@ -953,6 +1021,7 @@ ml_parse_cpu_topology(void)
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++	(void)PE_parse_boot_argn("small_cores", &small_cores_apart, sizeof(small_cores_apart));
+ 
+ #if defined(SWEET)
+ 	/* Opt in to SMP: cpus=N (N <= SWEET_SMP_MAX_CPUS; cores 6-7 are the A76s). */
+@@ -1023,6 +1092,14 @@ ml_parse_cpu_topology(void)
+ 		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+ 
+ 		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
++		if (cpu->l2_access_penalty == 0 && small_cores_apart != 0 && !is_boot_cpu &&
++		    (ml_readprop(child, "small-core", 0) != 0
++#if defined(SANTONI)
++		    || ((cpu->phys_id >> 8) == 0)
++#endif
++		    )) {
++			cpu->l2_access_penalty = 1;
++		}
+ 		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+ 		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+ 		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+@@ -1135,6 +1212,7 @@ ml_parse_cpu_topology(void)
+ 	cluster_offsets[0] = 0;
+ #endif
+ 	assert(topology_info.boot_cpu != NULL);
++	ml_choose_slow_core_partners();
+ 	ml_read_chip_revision(&topology_info.chip_revision);
+ 
+ 	/*
+@@ -1455,17 +1533,8 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
+ 	if (!is_boot_cpu) {
+ 		processor_init(processor, this_cpu_datap->cpu_number, pset);
+-
+-		if (this_cpu_datap->cpu_l2_access_penalty) {
+-			/*
+-			 * Cores that have a non-zero L2 access penalty compared
+-			 * to the boot processor should be de-prioritized by the
+-			 * scheduler, so that threads use the cores with better L2
+-			 * preferentially.
+-			 */
+-			processor_set_primary(processor, master_processor);
+-		}
+ 	}
++	ml_pair_slow_processors(this_cpu_datap->cpu_number);
+ 
+ 	*processor_out = processor;
+ 	*ipi_handler_out = cpu_signal_handler;
+diff --git a/osfmk/arm64/user_exception_trace.c b/osfmk/arm64/user_exception_trace.c
+new file mode 100644
+index 0000000..fc2c29f
+--- /dev/null
++++ b/osfmk/arm64/user_exception_trace.c
+@@ -0,0 +1,405 @@
++/*
++ * Zero-cost opt-in userland exception, SIGABRT, and thread-stack/top sampler
++ * (ported from hakios user_exception_trace.c):
++ *   - systrace=1: trace fatal user exceptions + register strings + FP backtrace
++ *   - systrace=1 or abort_trace=1: trace __pthread_kill(SIGABRT) user stacks
++ *   - ustacks=NAME|top ustacks_at=SEC [ustacks_ms=MS ustacks_threads=N ustacks_tname=STR ustacks_count=N]
++ */
++
++#include <arm/thread.h>
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/locks.h>
++#include <kern/misc_protos.h>
++#include <kern/queue.h>
++#include <kern/recount.h>
++#include <kern/startup.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <mach/exception_types.h>
++#include <mach/machine/thread_status.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include <vm/vm_map.h>
++#include <vm/vm_shared_region.h>
++
++extern char *proc_name_address(struct proc *p);
++extern int proc_pid(struct proc *p);
++extern void bsd_getthreadname(void *uth, char *buffer);
++extern queue_head_t tasks;
++extern lck_mtx_t tasks_threads_lock;
++
++void user_exception_trace(exception_type_t exception, mach_exception_data_t code,
++    mach_msg_type_number_t count, thread_t thread);
++void user_abort_trace(void);
++void ustacks_now(const char *name);
++
++static TUNABLE(uint32_t, user_exception_trace_enabled, "systrace", 0);
++static TUNABLE(uint32_t, user_abort_trace_enabled, "abort_trace", 0);
++
++static bool
++plausible_user_address(uint64_t address)
++{
++	return address >= 0x100000000ULL && address < MACH_VM_MAX_ADDRESS;
++}
++
++void
++user_exception_trace(exception_type_t exception, mach_exception_data_t code,
++    mach_msg_type_number_t count, thread_t thread)
++{
++	static const unsigned message_registers[] = { 0, 1, 2, 3, 8, 16 };
++	const arm_saved_state_t *state;
++	vm_shared_region_t region;
++	uint64_t frame[2], fp;
++	uint32_t slide = 0;
++	task_t task;
++	struct proc *proc;
++
++	if (__probable(user_exception_trace_enabled == 0) || thread != current_thread()) {
++		return;
++	}
++	if (exception != EXC_BAD_ACCESS && exception != EXC_BAD_INSTRUCTION &&
++	    exception != EXC_ARITHMETIC && exception != EXC_BREAKPOINT) {
++		return;
++	}
++	task = get_threadtask(thread);
++	state = get_user_regs(thread);
++	if (task == kernel_task || state == NULL || !is_saved_state64(state)) {
++		return;
++	}
++	region = vm_shared_region_get(task);
++	if (region != NULL) {
++		slide = region->sr_slide;
++		vm_shared_region_deallocate(region);
++	}
++	proc = get_bsdtask_info(task);
++
++	printf("usertrap: %s[%d] exception %d code 0x%llx 0x%llx: pc 0x%llx lr 0x%llx sp 0x%llx, slide 0x%x\n",
++	    proc ? proc_name_address(proc) : "?", proc ? proc_pid(proc) : -1, exception,
++	    count > 0 ? (unsigned long long)code[0] : 0ULL,
++	    count > 1 ? (unsigned long long)code[1] : 0ULL,
++	    (unsigned long long)get_saved_state_pc(state),
++	    (unsigned long long)get_saved_state_lr(state),
++	    (unsigned long long)get_saved_state_sp(state), slide);
++
++	for (unsigned i = 0; i < sizeof(message_registers) / sizeof(message_registers[0]); i++) {
++		uint64_t value = (uint64_t)get_saved_state_reg(state, message_registers[i]);
++		char text[128];
++		vm_size_t length = 0;
++		bool printable = true;
++
++		if (!plausible_user_address(value)) {
++			continue;
++		}
++		bzero(text, sizeof(text));
++		(void)copyinstr((user_addr_t)value, text, sizeof(text) - 1, &length);
++		for (unsigned c = 0; c < 6; c++) {
++			printable = printable && text[c] >= 0x20 && text[c] < 0x7f;
++		}
++		if (printable) {
++			printf("usertrap:   x%u -> \"%s\"\n", message_registers[i], text);
++		}
++	}
++
++	fp = (uint64_t)get_saved_state_fp(state);
++	for (int depth = 0; depth < 10 && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf("usertrap:   called from 0x%llx\n", (unsigned long long)frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
++
++void
++user_abort_trace(void)
++{
++	if (__probable(user_exception_trace_enabled == 0 && user_abort_trace_enabled == 0)) {
++		return;
++	}
++	thread_t thread = current_thread();
++	task_t task = get_threadtask(thread);
++	const arm_saved_state_t *state = get_user_regs(thread);
++	struct proc *proc = get_bsdtask_info(task);
++	vm_shared_region_t region;
++	uint64_t frame[2], fp;
++	uint32_t slide = 0;
++
++	if (task == kernel_task || state == NULL || !is_saved_state64(state)) {
++		return;
++	}
++	region = vm_shared_region_get(task);
++	if (region != NULL) {
++		slide = region->sr_slide;
++		vm_shared_region_deallocate(region);
++	}
++	printf("userabort: %s[%d] aborts, slide 0x%x; called from:",
++	    proc ? proc_name_address(proc) : "?", proc ? proc_pid(proc) : -1, slide);
++	fp = (uint64_t)get_saved_state_fp(state);
++	for (int depth = 0; depth < 24 && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf(" 0x%llx", (unsigned long long)frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("\n");
++}
++
++#define USTACKS_MAX_THREADS 96
++#define USTACKS_MAX_FRAMES  14
++#define USTACKS_TOP_TASKS   512
++#define USTACKS_TOP_LINES   12
++
++static char ustacks_name[32];
++static uint32_t ustacks_every;
++static uint32_t ustacks_threads = USTACKS_MAX_THREADS;
++static char ustacks_tname[32];
++static uint32_t ustacks_count;
++static thread_call_t ustacks_call;
++
++static void
++ustacks_task(task_t task, struct proc *proc)
++{
++	static struct {
++		uint64_t tid, pc, lr, fp;
++		int state;
++		char name[64];
++	} snap[USTACKS_MAX_THREADS];
++	char line[512];
++	int at;
++	vm_shared_region_t region;
++	vm_map_t map, old_map;
++	thread_t thread;
++	uint32_t slide = 0;
++	unsigned count = 0;
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		const arm_saved_state_t *state = get_user_regs(thread);
++
++		if (count == USTACKS_MAX_THREADS || count >= ustacks_threads ||
++		    state == NULL || !is_saved_state64(state)) {
++			continue;
++		}
++		snap[count].name[0] = 0;
++		if (get_bsdthread_info(thread) != NULL) {
++			bsd_getthreadname(get_bsdthread_info(thread), snap[count].name);
++			snap[count].name[63] = 0;
++		}
++		if (ustacks_tname[0] != 0 && strcmp(ustacks_tname, "*") != 0 &&
++		    strnstr(snap[count].name, ustacks_tname, sizeof(snap[count].name)) == NULL) {
++			continue;
++		}
++		snap[count].tid = thread_tid(thread);
++		snap[count].state = thread->state;
++		snap[count].pc = get_saved_state_pc(state);
++		snap[count].lr = get_saved_state_lr(state);
++		snap[count].fp = get_saved_state_fp(state);
++		count++;
++	}
++	map = task->map;
++	if (map != VM_MAP_NULL) {
++		vm_map_reference(map);
++	}
++	task_unlock(task);
++	if (map == VM_MAP_NULL) {
++		return;
++	}
++	region = vm_shared_region_get(task);
++	if (region != NULL) {
++		slide = region->sr_slide;
++		vm_shared_region_deallocate(region);
++	}
++	clock_sec_t secs;
++	clock_usec_t usecs;
++	uint64_t nanos;
++
++	clock_get_system_microtime(&secs, &usecs);
++	absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
++	printf("ustacks: %s[%d] %u threads, slide 0x%x, uptime %lu.%03u, at %llu\n",
++	    proc_name_address(proc), proc_pid(proc), count, slide,
++	    (unsigned long)secs, (unsigned)usecs / 1000u, (unsigned long long)(nanos / 1000u));
++
++	old_map = vm_map_switch(map);
++	for (unsigned i = 0; i < count; i++) {
++		uint64_t frame[2], fp = snap[i].fp;
++
++		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s%s: 0x%llx 0x%llx",
++		    (unsigned long long)snap[i].tid,
++		    snap[i].name[0] ? " \"" : "", snap[i].name, snap[i].name[0] ? "\"" : "",
++		    (snap[i].state & TH_RUN) ? " (running)" : "",
++		    (unsigned long long)snap[i].pc, (unsigned long long)snap[i].lr);
++		for (int depth = 0; depth < USTACKS_MAX_FRAMES && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
++			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++				break;
++			}
++			if (at < (int)sizeof(line) - 24) {
++				at += snprintf(line + at, sizeof(line) - (size_t)at, " 0x%llx",
++				    (unsigned long long)frame[1]);
++			}
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++	}
++	vm_map_switch(old_map);
++	vm_map_deallocate(map);
++}
++
++static void
++ustacks_top(void)
++{
++	static struct {
++		int pid;
++		uint64_t total;
++		uint64_t used;
++		char name[33];
++	} now[USTACKS_TOP_TASKS];
++	static struct {
++		int pid;
++		uint64_t total;
++	} before[USTACKS_TOP_TASKS];
++	static unsigned before_count;
++	static uint64_t before_when;
++	uint64_t when = mach_absolute_time(), elapsed = when - before_when, elapsed_ns = 0, busy = 0;
++	unsigned count = 0;
++	task_t task;
++
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		struct proc *proc = get_bsdtask_info(task);
++		struct recount_times_mach times;
++
++		if (count == USTACKS_TOP_TASKS || proc == NULL) {
++			continue;
++		}
++		times = recount_task_times(task);
++		now[count].pid = proc_pid(proc);
++		now[count].total = times.rtm_user + times.rtm_system;
++		strlcpy(now[count].name, proc_name_address(proc), sizeof(now[count].name));
++		count++;
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++
++	for (unsigned i = 0; i < count; i++) {
++		uint64_t earlier = 0;
++		for (unsigned j = 0; j < before_count; j++) {
++			if (before[j].pid == now[i].pid) {
++				earlier = before[j].total;
++				break;
++			}
++		}
++		now[i].used = now[i].total - MIN(earlier, now[i].total);
++		busy += now[i].used;
++	}
++	absolutetime_to_nanoseconds(elapsed, &elapsed_ns);
++	printf("top: in the last %llu ms CPU busy %llu%%\n",
++	    (unsigned long long)(elapsed_ns / NSEC_PER_MSEC),
++	    (unsigned long long)(elapsed ? (busy * 100ULL / elapsed) : 0ULL));
++	for (unsigned i = 0; i < count; i++) {
++		before[i].pid = now[i].pid;
++		before[i].total = now[i].total;
++	}
++	before_count = count;
++	before_when = when;
++	for (unsigned line = 0; line < USTACKS_TOP_LINES && count != 0 && elapsed != 0; line++) {
++		unsigned most = 0;
++		for (unsigned i = 1; i < count; i++) {
++			if (now[i].used > now[most].used) {
++				most = i;
++			}
++		}
++		if (now[most].used * 1000ULL / elapsed == 0) {
++			break;
++		}
++		printf("top:  %3llu.%llu%%  %s[%d]\n",
++		    (unsigned long long)(now[most].used * 100ULL / elapsed),
++		    (unsigned long long)((now[most].used * 1000ULL / elapsed) % 10ULL),
++		    now[most].name, now[most].pid);
++		now[most].used = 0;
++	}
++}
++
++static void
++ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static task_t found[8];
++	unsigned count = 0;
++	task_t task;
++
++	if (strcmp(ustacks_name, "top") == 0) {
++		ustacks_top();
++		goto again;
++	}
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		struct proc *proc = get_bsdtask_info(task);
++
++		if (count < 8 && proc != NULL &&
++		    strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
++			task_reference(task);
++			found[count++] = task;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	if (count == 0) {
++		printf("ustacks: no process called %s\n", ustacks_name);
++	}
++	for (unsigned i = 0; i < count; i++) {
++		struct proc *proc = get_bsdtask_info(found[i]);
++		if (proc != NULL) {
++			ustacks_task(found[i], proc);
++		}
++		task_deallocate(found[i]);
++	}
++again:
++	if (ustacks_count != 0 && --ustacks_count == 0) {
++		return;
++	}
++	if (ustacks_every != 0) {
++		uint64_t deadline;
++		clock_interval_to_deadline(ustacks_every, NSEC_PER_MSEC, &deadline);
++		thread_call_enter_delayed(ustacks_call, deadline);
++	}
++}
++
++void
++ustacks_now(const char *name)
++{
++	strlcpy(ustacks_name, name, sizeof(ustacks_name));
++	if (ustacks_call == NULL) {
++		ustacks_call = thread_call_allocate(ustacks_fire, NULL);
++	}
++	thread_call_enter(ustacks_call);
++}
++
++__startup_func
++static void
++ustacks_init(void)
++{
++	uint32_t at = 0;
++	uint64_t deadline;
++
++	if (!PE_parse_boot_argn("ustacks", ustacks_name, sizeof(ustacks_name)) ||
++	    !PE_parse_boot_argn("ustacks_at", &at, sizeof(at)) || at == 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("ustacks_ms", &ustacks_every, sizeof(ustacks_every));
++	(void)PE_parse_boot_argn("ustacks_threads", &ustacks_threads, sizeof(ustacks_threads));
++	(void)PE_parse_boot_argn("ustacks_tname", ustacks_tname, sizeof(ustacks_tname));
++	(void)PE_parse_boot_argn("ustacks_count", &ustacks_count, sizeof(ustacks_count));
++	ustacks_call = thread_call_allocate(ustacks_fire, NULL);
++	clock_interval_to_deadline(at, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(ustacks_call, deadline);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, ustacks_init);
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index b0dad49..e3e850d 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -105,3 +105,4 @@ osfmk/arm64/machine_remote_time.c optional config_mach_bridge_recv_time
+ osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
+ 
+ osfmk/arm/counter.c	standard
++osfmk/arm64/user_exception_trace.c	standard
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index a20a764..6808c93 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -636,6 +636,11 @@ check_exc_receiver_dependency(
+  *	Returns:
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
++#if defined(__arm64__)
++extern void user_exception_trace(exception_type_t exception, mach_exception_data_t code,
++    mach_msg_type_number_t count, thread_t thread);
++#endif
++
+ kern_return_t
+ exception_triage_thread(
+ 	exception_type_t        exception,
+@@ -650,6 +655,10 @@ exception_triage_thread(
+ 	struct exception_action *actions;
+ 	kern_return_t   kr = KERN_FAILURE;
+ 
++#if defined(__arm64__)
++	user_exception_trace(exception, code, codeCnt, thread);
++#endif
++
+ 	assert(exception != EXC_RPC_ALERT);
+ 
+ 	/*
+diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
+index a5f68ad..348616e 100644
+--- a/osfmk/kern/sched.h
++++ b/osfmk/kern/sched.h
+@@ -463,5 +463,11 @@ MACRO_END
+ extern int sched_rt_n_backup_processors;
+ 
+ extern bool system_is_SMT;
++/*
++ * True when processor_set_primary() pairs slower independent cores (e.g.
++ * MSM8940 1.09 GHz A53 cluster) with faster ones (1.40 GHz A53 cluster) inside
++ * one flat pset rather than SMT sibling threads sharing one execution core.
++ */
++extern bool sched_slow_secondaries;
+ 
+ #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 3657d83..ded2ff4 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3204,7 +3204,7 @@ extern int sched_allow_rt_smt;
+ static bool
+ sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread)
+ {
+-	if (processor->processor_primary != processor) {
++	if (processor->processor_primary != processor && !sched_slow_secondaries) {
+ 		/*
+ 		 * This is a secondary SMT processor.  If the primary is running
+ 		 * a realtime thread, only allow realtime threads on the secondary.
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..12cf55d 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2042,6 +2042,7 @@ sched_vm_group_maintenance(void)
+ #endif
+ 
+ int sched_allow_rt_smt = 1;
++bool sched_slow_secondaries = false;
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_allow_rt_steal = 1;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+@@ -2097,6 +2098,7 @@ void
+ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ {
+ 	processor_t ast_processor = NULL;
++	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	if (__improbable(sched_smt_balance == 0)) {
+@@ -2105,7 +2107,33 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ #endif
+ 
+ 	assert(cprocessor == current_processor());
+-	if (cprocessor->is_SMT == FALSE) {
++	if (cprocessor->is_SMT == FALSE && !sched_slow_secondaries) {
++		goto smt_balance_exit;
++	}
++
++	if (sched_slow_secondaries) {
++		integer_t highest = -1;
++
++		if (cprocessor->processor_primary != cprocessor) {
++			goto smt_balance_exit;
++		}
++		uint64_t running_secondaries = (cpset->cpu_state_map[PROCESSOR_RUNNING] & ~cpset->primary_map &
++		    ~cpset->pending_AST_URGENT_cpu_mask);
++		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
++			processor_t sprocessor = processor_array[cpuid];
++
++			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
++			    sprocessor->current_pri > MINPRI) {
++				highest = sprocessor->current_pri;
++				ast_processor = sprocessor;
++			}
++		}
++		if (ast_processor != PROCESSOR_NULL) {
++			ipi_type = sched_ipi_action(ast_processor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
++			if (ipi_type == SCHED_IPI_NONE) {
++				ast_processor = PROCESSOR_NULL;
++			}
++		}
+ 		goto smt_balance_exit;
+ 	}
+ 
+@@ -2119,8 +2147,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ 	}
+ 
+ 	processor_t sprocessor;
+-
+-	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
+ 	    ~cpset->primary_map);
+ 	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
+@@ -2581,6 +2607,9 @@ restart:
+ 		bool is_yielding         = (*reason & AST_YIELD) == AST_YIELD;
+ 
+ 		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
++		if (needs_smt_rebalance && sched_slow_secondaries) {
++			needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++		}
+ 
+ 		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
+ 
+@@ -2705,7 +2734,7 @@ pick_new_rt_thread:
+ 
+ 				clear_pending_AST_bits(pset, processor, 3);
+ 
+-				if (processor->processor_secondary != NULL) {
++				if (processor->processor_secondary != NULL && !sched_slow_secondaries) {
+ 					processor_t sprocessor = processor->processor_secondary;
+ 					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
+ 						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
+@@ -2774,7 +2803,8 @@ send_followup_ipi_before_idle:
+ 				goto restart;
+ 			}
+ 
+-			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES)) {
++			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES) &&
++			    !sched_slow_secondaries) {
+ 				/* secondary can only run realtime thread */
+ 				if (idle_reason == 0) {
+ 					idle_reason = 4;

@@ -1,0 +1,1556 @@
+Subject: [PATCH 0272] ugg/v85: xpcproxy pidversion, kern.exec_inject, HFS+ FPFS 'J' fsctls, full Sandbox MAC, sleep guard, early wlan MAC, AKS selectors
+
+1. bsd/kern/kern_exec.c:
+   - Preserve xpcproxy pidversion across exec (xpcproxy_idversion=0 default;
+     optional xpcproxy_strict=1) so RunningBoard audit tokens remain valid for
+     WebKit/Safari/appex entitlement and assertion checks.
+   - Add dynamic 4 KB sysctl kern.exec_inject ("LIBRARY NAME|*.app|*.appex ...")
+     with ":" multi-dylib chaining, cleanly merged and deduplicated with
+     existing built-in ugg_exec_dyld_insert() into one DYLD_INSERT_LIBRARIES.
+   - Add exec_env= boot-arg env injection and opt-in applog=0/1/2 + applog_name=.
+2. bsd/sweet_hfs/core/hfs_readwrite.c + bsd/vfs/vfs_syscalls.c:
+   - Emulate APFS 'J' sync-root fsctls (_IOW/_IOR('J', 72), _IOR('J', 74)) via
+     xattr com.apple.hakios.syncroot on HFS+ (hfs_fpfs=1 default), returning
+     ENOTSUP for other 'J' requests instead of ENOTTY, plus VFS ENOTTY fallback
+     for non-APFS volumes so Files.app / FPFS "On My iPhone" works natively.
+3. bsd/kern/sweet_amfi.c:
+   - Full permissive Sandbox state tracking (sbx=2 default, sbx=0 opt-out):
+     op 2 (sandbox_check by pid/audit_token/uniqueid/reference), op 0x41
+     (state flags), op 0x1c/0x1d (reference retain/release), ops 0/1/0x1e
+     (sandbox_apply/init), formatted op 5 extension tokens, atomic unique op 6
+     handles via OSIncrementAtomic64, fork/exec/exit MAC hooks, and 40-entry
+     entitlement-backed priv_grant (privs=1 default, preserving all baseline
+     grants and 0271's container path table with stack fallback).
+4. iokit/Kernel/IOPMrootDomain.cpp:
+   - Default gSleepDisabledFlag = 1 (opt-out syssleep=1) so powerd does not
+     wedge SMP cores in IOCPUSleepKernel() on screen lock.
+5. iokit/Kernel/arm/UggWiFiNub.cpp:
+   - Populate /arm-io/wlan local-mac-address in ugg_wifi_ioreg_init() (and
+     refresh with real WCNSS MAC on probe) to eliminate MobileGestalt 5s stalls.
+6. iokit/Kernel/arm/SweetKeyStore.cpp:
+   - Add prepare()/complete() on out-of-line descriptors, release async wake
+     ports on success, and implement selectors 0x17 (GetBagUUID), 0x1f
+     (GetConfiguration), 0x20 (LockDeviceNow), 0x28 (Generation), 0x64
+     (AssertPromote), and 0x73 (Prewarm).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bbc5004..6c718ef 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2622,6 +2622,52 @@ done:
+ 	return ret;
+ }
+ 
++/*
++ * Opt-in bring-up aid, boot-arg applog=1: redirect /dev/null stdout/stderr on
++ * posix_spawn to /dev/console; applog=2 also adds OS_ACTIVITY_DT_MODE=YES
++ * (or applog=1 with applog_name=NAME[,NAME...] for targeted processes/appex).
++ */
++static TUNABLE(uint32_t, exec_applog, "applog", 0);
++static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++
++static bool
++exec_applog_oslog(struct image_params *imgp)
++{
++	const char *name, *p = exec_applog_name;
++
++	if (exec_applog >= 2) {
++		return true;
++	}
++	if (exec_applog == 0 || *p == 0 || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	while (*p != 0) {
++		const char *word = p;
++
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen &&
++		    strncmp(word, name, (size_t)(p - word)) == 0) {
++			return true;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
++static const char *
++exec_applog_path(int fd, const char *path)
++{
++	if (__improbable(exec_applog != 0) && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
++		return "/dev/console";
++	}
++	return path;
++}
++
+ /*
+  * exec_handle_file_actions
+  *
+@@ -2691,7 +2737,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+ 			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
+ 
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
+-			    CAST_USER_ADDR_T(psfa->psfaa_openargs.psfao_path),
++			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
+ 			    imgp->ip_vfs_context);
+ 
+ 			error = open1(imgp->ip_vfs_context, ndp,
+@@ -5671,10 +5717,168 @@ ugg_exec_dyld_insert(struct image_params *imgp)
+ }
+ #endif
+ 
++/*
++ * Dynamic DYLD injection via sysctl kern.exec_inject (4 KB):
++ *   "LIBRARY NAME [NAME...] [; LIBRARY NAME...]"
++ * Supports exact binary basenames and "*SUFFIX" bundle directory wildcards
++ * (e.g. "*.app", "*.appex"). Merged cleanly with built-in ugg_exec_dyld_insert()
++ * into a single ":"-delimited DYLD_INSERT_LIBRARIES environment entry.
++ */
++static char exec_inject_conf[4096];
++SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED,
++    exec_inject_conf, sizeof(exec_inject_conf),
++    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++
++static bool
++exec_inject_in_bundle(struct image_params *imgp, const char *suffix, size_t length)
++{
++	const char *start = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++	const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++
++	if (start == NULL || name == NULL || name <= start || (size_t)(name - start) <= length || name[-1] != '/') {
++		return false;
++	}
++	return strncmp(name - 1 - length, suffix, length) == 0;
++}
++
++static bool
++exec_inject_list_contains(const char *list, const char *lib, size_t liblen)
++{
++	const char *cur = list;
++
++	while (*cur != 0) {
++		const char *sep = cur;
++		while (*sep != 0 && *sep != ':') {
++			sep++;
++		}
++		if ((size_t)(sep - cur) == liblen && memcmp(cur, lib, liblen) == 0) {
++			return true;
++		}
++		cur = (*sep == ':') ? (sep + 1) : sep;
++	}
++	return false;
++}
++
++static bool
++exec_inject_build_env(struct image_params *imgp, const char *builtin, char *env, size_t size)
++{
++	static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
++	const size_t prefix_len = sizeof(prefix) - 1;
++	size_t used = strlcpy(env, prefix, size);
++	bool any = false;
++
++	if (builtin != NULL && strncmp(builtin, prefix, prefix_len) == 0) {
++		const char *vals = builtin + prefix_len;
++		size_t vlen = strlen(vals);
++		if (vlen > 0 && used + vlen < size) {
++			memcpy(env + used, vals, vlen);
++			used += vlen;
++			env[used] = 0;
++			any = true;
++		}
++	}
++
++	const char *p = exec_inject_conf;
++	if (*p != 0 && imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) {
++		const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++		size_t namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++
++		while (*p != 0) {
++			const char *library;
++			size_t liblen;
++			bool matched = false;
++
++			while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ';') {
++				p++;
++			}
++			library = p;
++			while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ';') {
++				p++;
++			}
++			liblen = (size_t)(p - library);
++			while (*p == ' ' || *p == '\t') {
++				while (*p == ' ' || *p == '\t') {
++					p++;
++				}
++				if (*p == 0 || *p == ';' || *p == '\n' || *p == '\r') {
++					break;
++				}
++				const char *word = p;
++
++				while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ';') {
++					p++;
++				}
++				if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
++				    strncmp(word, name, namelen) == 0) {
++					matched = true;
++				}
++				if (!matched && liblen != 0 && p - word > 1 && word[0] == '*' &&
++				    exec_inject_in_bundle(imgp, word + 1, (size_t)(p - word) - 1)) {
++					matched = true;
++				}
++			}
++			if (matched && liblen != 0 &&
++			    !exec_inject_list_contains(env + prefix_len, library, liblen) &&
++			    used + (any ? 1 : 0) + liblen < size) {
++				if (any) {
++					env[used++] = ':';
++				}
++				memcpy(env + used, library, liblen);
++				used += liblen;
++				env[used] = 0;
++				any = true;
++			}
++		}
++	}
++	return any;
++}
++
++static int __attribute__((noinline))
++exec_add_boot_env(struct image_params *imgp, int new_ptr_size)
++{
++	char exec_env[256];
++	const char *p;
++	int error = 0;
++
++	if (!PE_parse_boot_arg_str("exec_env", exec_env, sizeof(exec_env))) {
++		return 0;
++	}
++	for (p = exec_env; *p != 0;) {
++		char one[128];
++		size_t n = 0;
++
++		while (*p != 0 && *p != ',' && n < sizeof(one) - 1) {
++			one[n++] = *p++;
++		}
++		one[n] = 0;
++		bool truncated = *p != 0 && *p != ',';
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if (*p == ',') {
++			p++;
++		}
++		if (truncated || n == 0 || one[0] == '=' || strchr(one, '=') == NULL) {
++			continue;
++		}
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(one), UIO_SYSSPACE, TRUE);
++		if (error) {
++			return error;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			return E2BIG;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++	return 0;
++}
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
++	char            inject_env[768];
+ 	int error = 0;
+ 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
+ 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
+@@ -5844,10 +6048,30 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++	{
++		const char *ugg_loader = NULL;
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+-	const char *ugg_loader = ugg_exec_dyld_insert(imgp);
+-	if (ugg_loader != NULL) {
+-		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ugg_loader), UIO_SYSSPACE, TRUE);
++		ugg_loader = ugg_exec_dyld_insert(imgp);
++#endif
++		if (exec_inject_build_env(imgp, ugg_loader, inject_env, sizeof(inject_env))) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++			if (imgp->ip_strings != NULL) {
++				printf("UGG DYLD: injecting %s into %s\n",
++				    inject_env + 22, imgp->ip_strings + strlen(EXECUTABLE_KEY));
++			}
++		}
++	}
++	if (__improbable(exec_applog != 0) && exec_applog_oslog(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("OS_ACTIVITY_DT_MODE=YES"), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
+@@ -5857,9 +6081,11 @@ exec_extract_strings(struct image_params *imgp)
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+-		printf("UGG DYLD: injecting %s into %s\n", ugg_loader + 22, imgp->ip_strings + strlen(EXECUTABLE_KEY));
+ 	}
+-#endif
++	error = exec_add_boot_env(imgp, new_ptr_size);
++	if (error) {
++		goto bad;
++	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+@@ -6738,7 +6964,32 @@ handle_mac_transition:
+ 	}
+ 
+ 	/* Update the process' identity version and set the security token */
+-	proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++	{
++		/*
++		 * Preserve identity version when xpcproxy execs into its target service
++		 * so RunningBoard's pre-exec audit token stays valid for entitlement and
++		 * assertion checks (e.g. WebKit / Safari / App Extensions).
++		 * Boot-args: xpcproxy_idversion=1 restores stock XNU renewal;
++		 * xpcproxy_strict=1 restricts preservation to launchd children from rootfs.
++		 */
++		static TUNABLE(uint32_t, xpcproxy_idversion, "xpcproxy_idversion", 0);
++		static TUNABLE(uint32_t, xpcproxy_strict, "xpcproxy_strict", 0);
++		bool preserve_version = !xpcproxy_idversion &&
++		    strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) == 0;
++
++		if (preserve_version && xpcproxy_strict) {
++			proc_t self = current_proc();
++			preserve_version = proc_ppid(self) == 1 && self->p_textvp != NULLVP &&
++			    rootvnode != NULLVP && vnode_mount(self->p_textvp) == vnode_mount(rootvnode);
++			static volatile SInt32 denied;
++			if (!preserve_version && denied < 16 && OSIncrementAtomic(&denied) < 16) {
++				printf("exec: xpcproxy identity version renewed (xpcproxy_strict=1)\n");
++			}
++		}
++		if (!preserve_version) {
++			proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++		}
++	}
+ 	task_set_uniqueid(task);
+ 	set_security_token_task_internal(p, task);
+ 
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 597be07..89d08f8 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -23,22 +23,30 @@
+  * panic with a clear message instead of being NULL.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/cs_blobs.h>
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/startup.h>
++#include <kern/task.h>
+ #include <sys/param.h>
+ #include <libkern/amfi/amfi.h>
+ #include <libkern/OSAtomic.h>
++#include <libkern/OSByteOrder.h>
+ #include <mach/kern_return.h>
++#include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/codesign.h>
+ #include <sys/errno.h>
++#include <sys/kauth.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+-#include <sys/proc.h>
++#include <sys/proc_internal.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+-#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_map.h>
+ #include <security/mac_policy.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+@@ -401,6 +409,630 @@ sweet_sandbox_get_container(struct proc *caller, int64_t target_pid,
+ 	return found;
+ }
+ 
++/*
++ * Full permissive Sandbox state tracking (ported from hakios kern_minimac):
++ * Tracks which processes are sandboxed (seatbelt-profiles entitlement at exec,
++ * third-party container apps, sandbox_init/apply, inherited across fork/spawn)
++ * while still allowing all operations. Boot-arg sbx=2 (default: daemons+apps),
++ * sbx=1 (daemons only), sbx=0 (disable state tracking).
++ */
++#define SWEET_SB_SYSCALL_SET_PROFILE      0
++#define SWEET_SB_SYSCALL_SET_BUILTIN      1
++#define SWEET_SB_SYSCALL_CHECK            2
++#define SWEET_SB_SYSCALL_CONTAINER_PATH   4
++#define SWEET_SB_SYSCALL_EXT_ISSUE        5
++#define SWEET_SB_SYSCALL_EXT_CONSUME      6
++#define SWEET_SB_SYSCALL_REF_RETAIN       0x1c
++#define SWEET_SB_SYSCALL_REF_RELEASE      0x1d
++#define SWEET_SB_SYSCALL_INIT_FROM_PID    0x1e
++#define SWEET_SB_SYSCALL_STATE_FLAG       0x41
++
++#define SWEET_SB_CHECK_BY_AUDIT_TOKEN     0x40000000ULL
++#define SWEET_SB_CHECK_BY_UNIQUEID        0x80000000ULL
++#define SWEET_SB_CHECK_BY_REFERENCE       (SWEET_SB_CHECK_BY_AUDIT_TOKEN | SWEET_SB_CHECK_BY_UNIQUEID)
++#define SWEET_SB_TOKEN_SIZE               0x800
++#define SWEET_SB_PROFILE_MAX              40
++#define SWEET_SB_MAX_PROCS                1024
++#define SWEET_SB_REPORTED                 0x1
++
++struct sweet_sb_check_args {
++	uint64_t result;
++	int64_t  pid;
++	uint64_t operation;
++	uint64_t filter_type;
++	uint64_t filter_arg;
++	uint64_t flags;
++	uint64_t id;
++};
++
++struct sweet_sb_state_flag_args {
++	int64_t  pid;
++	uint64_t pidversion;
++	uint64_t name;
++};
++
++struct sweet_sb_issue_args {
++	uint64_t extension_class;
++	uint64_t type;
++	uint64_t name;
++	uint64_t flags;
++	uint64_t token;
++	int64_t  pid;
++	uint64_t pidversion;
++};
++
++struct sweet_sb_consume_args {
++	uint64_t token;
++	uint64_t length;
++	uint64_t handle;
++};
++
++struct sweet_sb_reference_args {
++	int64_t  pid;
++	uint64_t pidversion;
++	uint64_t reference;
++};
++
++struct sweet_sb_proc {
++	uint64_t uniqueid;
++	uint32_t flags;
++	char     profile[SWEET_SB_PROFILE_MAX];
++};
++
++static TUNABLE(uint32_t, sweet_sbx_mode, "sbx", 2);
++static struct sweet_sb_proc sweet_sb_procs[SWEET_SB_MAX_PROCS];
++static unsigned sweet_sb_nprocs;
++static unsigned sweet_sb_total;
++static unsigned sweet_sb_app_total;
++static unsigned sweet_sb_unsandboxed_reports;
++static volatile SInt64 sweet_sb_next_handle;
++
++static bool
++sweet_sb_app_path(const char *path)
++{
++	static const char prefix[] = "/var/containers/Bundle/Application/";
++	const size_t prefix_len = sizeof(prefix) - 1;
++
++	if (strncmp(path, "/private/", 9) == 0) {
++		path += 8;
++	}
++	return strncmp(path, prefix, prefix_len) == 0 &&
++	       path[prefix_len] != '\0' && path[prefix_len] != '/';
++}
++
++static const char *
++sweet_sb_skip_space(const char *s, const char *end)
++{
++	while (s < end && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) {
++		s++;
++	}
++	return s;
++}
++
++static bool
++sweet_sb_expect(const char **s, const char *end, const char *what)
++{
++	size_t len = strlen(what);
++	const char *at = sweet_sb_skip_space(*s, end);
++
++	if ((size_t)(end - at) < len || memcmp(at, what, len) != 0) {
++		return false;
++	}
++	*s = at + len;
++	return true;
++}
++
++static bool
++sweet_sb_seatbelt_profile(const char *xml, size_t xml_len, char *name, size_t size)
++{
++	static const char key[] = "<key>seatbelt-profiles</key>";
++	const size_t key_len = sizeof(key) - 1;
++	const char *end = xml + xml_len, *s, *e;
++	size_t len;
++
++	for (s = xml; (size_t)(end - s) >= key_len; s++) {
++		if (*s == '<' && memcmp(s, key, key_len) == 0) {
++			break;
++		}
++	}
++	if ((size_t)(end - s) < key_len) {
++		return false;
++	}
++	s += key_len;
++	if (!sweet_sb_expect(&s, end, "<array>") || !sweet_sb_expect(&s, end, "<string>")) {
++		return false;
++	}
++	for (e = s; e < end && *e != '<'; e++) {
++	}
++	len = (size_t)(e - s);
++	if (len == 0 || !sweet_sb_expect(&e, end, "</string>") || size == 0) {
++		return false;
++	}
++	if (len >= size) {
++		len = size - 1;
++	}
++	memcpy(name, s, len);
++	name[len] = '\0';
++	return true;
++}
++
++static struct sweet_sb_proc *
++sweet_sb_lookup_locked(uint64_t uniqueid)
++{
++	for (unsigned i = 0; i < sweet_sb_nprocs; i++) {
++		if (sweet_sb_procs[i].uniqueid == uniqueid) {
++			return &sweet_sb_procs[i];
++		}
++	}
++	return NULL;
++}
++
++static int
++sweet_sb_record_locked(uint64_t uniqueid, const char *profile)
++{
++	if (sweet_sb_lookup_locked(uniqueid) != NULL) {
++		return EEXIST;
++	}
++	if (sweet_sb_nprocs == SWEET_SB_MAX_PROCS) {
++		return ENOSPC;
++	}
++	struct sweet_sb_proc *entry = &sweet_sb_procs[sweet_sb_nprocs++];
++	entry->uniqueid = uniqueid;
++	entry->flags = 0;
++	strlcpy(entry->profile, profile, sizeof(entry->profile));
++	return 0;
++}
++
++static int
++sweet_sb_record_replace_locked(uint64_t uniqueid, const char *profile)
++{
++	struct sweet_sb_proc *entry = sweet_sb_lookup_locked(uniqueid);
++
++	if (entry == NULL) {
++		return sweet_sb_record_locked(uniqueid, profile);
++	}
++	strlcpy(entry->profile, profile, sizeof(entry->profile));
++	return EEXIST;
++}
++
++static void
++sweet_sb_forget_locked(uint64_t uniqueid)
++{
++	struct sweet_sb_proc *entry = sweet_sb_lookup_locked(uniqueid);
++
++	if (entry != NULL) {
++		*entry = sweet_sb_procs[--sweet_sb_nprocs];
++	}
++}
++
++static int
++sweet_sb_format_token(char *token, size_t size, const char *extension_class, const char *name)
++{
++	static const char hash[] = "0000000000000000000000000000000000000000000000000000000000000000";
++	int len = snprintf(token, size, "%s;00;00000000;00000000;00000000;%016llx;%s;%s",
++	    hash, (unsigned long long)strlen(extension_class), extension_class, name);
++
++	return len < 0 || (size_t)len >= size ? ENAMETOOLONG : 0;
++}
++
++static void
++sweet_sb_mark(proc_t p, const char *profile, const char *how, bool always_log)
++{
++	static bool full_reported;
++	unsigned total = 0;
++	int error;
++
++	lck_mtx_lock(&sweet_sb_mtx);
++	error = sweet_sb_record_locked(proc_uniqueid(p), profile);
++	if (error == 0) {
++		total = ++sweet_sb_total;
++	}
++	lck_mtx_unlock(&sweet_sb_mtx);
++	if (error == ENOSPC && !full_reported) {
++		full_reported = true;
++		printf("SWEET Sandbox: table full (%d): %s[%d] not tracked\n",
++		    SWEET_SB_MAX_PROCS, p->p_comm, proc_getpid(p));
++	}
++	if (error == 0 && (always_log || (total != 0 && (total & (total - 1)) == 0))) {
++		printf("SWEET Sandbox: sandboxed %s[%d] by %s, profile %s (%u)\n",
++		    p->p_comm, proc_getpid(p), how, profile, total);
++	}
++}
++
++static bool
++sweet_sb_is_sandboxed(proc_t p, char *profile, size_t size, bool self)
++{
++	struct sweet_sb_proc *entry;
++	bool found = false;
++	bool report = false;
++
++	lck_mtx_lock(&sweet_sb_mtx);
++	entry = sweet_sb_lookup_locked(proc_uniqueid(p));
++	if (entry != NULL) {
++		found = true;
++		strlcpy(profile, entry->profile, size);
++		if (self && (entry->flags & SWEET_SB_REPORTED) == 0) {
++			entry->flags |= SWEET_SB_REPORTED;
++			report = true;
++		}
++	} else if (self && sweet_sb_unsandboxed_reports < 16) {
++		sweet_sb_unsandboxed_reports++;
++		report = true;
++	}
++	lck_mtx_unlock(&sweet_sb_mtx);
++	if (report) {
++		printf("SWEET Sandbox: check(self) %s[%d]: %s%s\n",
++		    p->p_comm, proc_getpid(p),
++		    found ? "sandboxed " : "unsandboxed", found ? profile : "");
++	}
++	return found;
++}
++
++static proc_t
++sweet_sb_find(int64_t pid, uint64_t flags, uint64_t id)
++{
++	proc_t p = proc_find((int)pid);
++
++	if (p != PROC_NULL &&
++	    (((flags & SWEET_SB_CHECK_BY_AUDIT_TOKEN) && (uint32_t)proc_pidversion(p) != (uint32_t)id) ||
++	    ((flags & SWEET_SB_CHECK_BY_UNIQUEID) && proc_uniqueid(p) != id))) {
++		proc_rele(p);
++		p = PROC_NULL;
++	}
++	return p;
++}
++
++/* Stack-based CFFIXED_USER_HOME= fallback if 256-entry container ring evicted an older process. */
++static bool
++sweet_sb_container_from_stack(int pid, int pidver, bool have_pidver, char *out, size_t outsz)
++{
++	static const char key[] = "CFFIXED_USER_HOME=";
++	const size_t key_len = sizeof(key) - 1;
++	proc_t tp = proc_find(pid);
++	if (tp == PROC_NULL) {
++		return false;
++	}
++	if (have_pidver && proc_pidversion(tp) != pidver) {
++		proc_rele(tp);
++		return false;
++	}
++	user_addr_t user_stack = tp->user_stack;
++	size_t argslen = tp->p_argslen;
++	task_t task = proc_task(tp);
++	if (user_stack == 0 || argslen == 0 || argslen > (128u * 1024u) || task == TASK_NULL) {
++		proc_rele(tp);
++		return false;
++	}
++	task_reference(task);
++	proc_rele(tp);
++	vm_map_t map = get_task_map_reference(task);
++	task_deallocate(task);
++	if (map == VM_MAP_NULL) {
++		return false;
++	}
++	vm_size_t strings_size = vm_map_round_page(argslen, vm_map_page_mask(map));
++	vm_offset_t strings = 0;
++	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++		vm_map_deallocate(map);
++		return false;
++	}
++	vm_map_copy_t copy = NULL;
++	if (vm_map_copyin(map, (vm_map_address_t)(user_stack - strings_size), strings_size, FALSE, &copy) != KERN_SUCCESS) {
++		copy = NULL;
++	}
++	vm_map_deallocate(map);
++	if (copy == NULL || vm_map_copy_overwrite(kernel_map, strings, copy, strings_size, FALSE) != KERN_SUCCESS) {
++		if (copy != NULL) {
++			vm_map_copy_discard(copy);
++		}
++		kmem_free(kernel_map, strings, strings_size);
++		return false;
++	}
++	bool found = false;
++	const char *end = (const char *)(strings + strings_size);
++	for (const char *s = end - argslen; s < end;) {
++		size_t len = strnlen(s, (size_t)(end - s));
++		if (len > key_len && s + len < end && strncmp(s, key, key_len) == 0) {
++			const char *val = s + key_len;
++			if (val[0] == '/') {
++				strlcpy(out, val, outsz);
++				found = true;
++			}
++			break;
++		}
++		s += len + 1;
++	}
++	kmem_free(kernel_map, strings, strings_size);
++	return found;
++}
++
++static int
++sweet_sb_check(proc_t caller, user_addr_t arg)
++{
++	struct sweet_sb_check_args args;
++	char profile[SWEET_SB_PROFILE_MAX];
++	uint64_t answer = 1;
++	proc_t target;
++	bool sandboxed;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (args.operation != 0) {
++		return 0;       /* every operation is allowed */
++	}
++	if ((args.flags & SWEET_SB_CHECK_BY_REFERENCE) == SWEET_SB_CHECK_BY_REFERENCE) {
++		lck_mtx_lock(&sweet_sb_mtx);
++		sandboxed = sweet_sb_lookup_locked(args.id) != NULL;
++		lck_mtx_unlock(&sweet_sb_mtx);
++		return sandboxed ? copyout(&answer, (user_addr_t)args.result, sizeof(answer)) : 0;
++	}
++	target = sweet_sb_find(args.pid, args.flags, args.id);
++	if (target == PROC_NULL) {
++		return ESRCH;
++	}
++	sandboxed = sweet_sb_is_sandboxed(target, profile, sizeof(profile), target == caller);
++	proc_rele(target);
++	return sandboxed ? copyout(&answer, (user_addr_t)args.result, sizeof(answer)) : 0;
++}
++
++static int
++sweet_sb_state_flag(proc_t caller, user_addr_t arg)
++{
++	struct sweet_sb_state_flag_args args;
++	char name[64] = "", profile[SWEET_SB_PROFILE_MAX];
++	proc_t target;
++	bool sandboxed;
++	size_t done;
++	int error, pid;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	(void)copyinstr((user_addr_t)args.name, name, sizeof(name), &done);
++	name[sizeof(name) - 1] = '\0';
++	target = sweet_sb_find(args.pid, SWEET_SB_CHECK_BY_AUDIT_TOKEN, args.pidversion);
++	if (target == PROC_NULL) {
++		return ESRCH;
++	}
++	pid = proc_getpid(target);
++	sandboxed = sweet_sb_is_sandboxed(target, profile, sizeof(profile), false);
++	proc_rele(target);
++	printf("SWEET Sandbox: state flag \"%s\" of [%d] from %s[%d]: %s\n",
++	    name, pid, caller->p_comm, proc_getpid(caller), sandboxed ? "set" : "refused");
++	return sandboxed ? 0 : EINVAL;
++}
++
++static int
++sweet_sb_issue(user_addr_t arg)
++{
++	struct sweet_sb_issue_args args;
++	char extension_class[128] = "";
++	char *name, *token;
++	size_t done;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (!args.token) {
++		return EINVAL;
++	}
++	if (args.extension_class != 0) {
++		(void)copyinstr((user_addr_t)args.extension_class, extension_class, sizeof(extension_class), &done);
++		extension_class[sizeof(extension_class) - 1] = '\0';
++	}
++	name = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	token = kalloc_data(SWEET_SB_TOKEN_SIZE, Z_WAITOK | Z_ZERO);
++	if (name == NULL || token == NULL) {
++		error = ENOMEM;
++	} else {
++		if (args.name != 0) {
++			(void)copyinstr((user_addr_t)args.name, name, MAXPATHLEN, &done);
++			name[MAXPATHLEN - 1] = '\0';
++		}
++		error = sweet_sb_format_token(token, SWEET_SB_TOKEN_SIZE, extension_class, name);
++		if (error == 0) {
++			error = copyout(token, (user_addr_t)args.token, strlen(token) + 1);
++		}
++	}
++	if (name != NULL) {
++		kfree_data(name, MAXPATHLEN);
++	}
++	if (token != NULL) {
++		kfree_data(token, SWEET_SB_TOKEN_SIZE);
++	}
++	return error;
++}
++
++static int
++sweet_sb_consume(user_addr_t arg)
++{
++	struct sweet_sb_consume_args args;
++	int64_t handle;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (!args.handle) {
++		return EINVAL;
++	}
++	handle = (int64_t)OSIncrementAtomic64(&sweet_sb_next_handle) + 1;
++	return copyout(&handle, (user_addr_t)args.handle, sizeof(handle));
++}
++
++static int
++sweet_sb_reference_retain(user_addr_t arg)
++{
++	struct sweet_sb_reference_args args;
++	uint64_t reference;
++	proc_t target;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (!args.reference) {
++		return EINVAL;
++	}
++	target = sweet_sb_find(args.pid, SWEET_SB_CHECK_BY_AUDIT_TOKEN, args.pidversion);
++	if (target == PROC_NULL) {
++		return ESRCH;
++	}
++	reference = proc_uniqueid(target);
++	proc_rele(target);
++	return copyout(&reference, (user_addr_t)args.reference, sizeof(reference));
++}
++
++static void
++sweet_sb_apply(proc_t caller, int call, user_addr_t arg)
++{
++	char profile[SWEET_SB_PROFILE_MAX] = "";
++	uint64_t first = 0;
++	proc_t source;
++	size_t done;
++
++	if (call == SWEET_SB_SYSCALL_SET_PROFILE) {
++		sweet_sb_mark(caller, "(compiled)", "sandbox_apply", true);
++		return;
++	}
++	if (copyin(arg, &first, sizeof(first)) != 0) {
++		return;
++	}
++	if (call == SWEET_SB_SYSCALL_SET_BUILTIN) {
++		if (copyinstr((user_addr_t)first, profile, sizeof(profile), &done) != 0) {
++			strlcpy(profile, "(builtin)", sizeof(profile));
++		}
++		profile[sizeof(profile) - 1] = '\0';
++		sweet_sb_mark(caller, profile, "sandbox_init", true);
++		return;
++	}
++	source = proc_find((int)(int64_t)first);
++	if (source != PROC_NULL && sweet_sb_is_sandboxed(source, profile, sizeof(profile), false)) {
++		sweet_sb_mark(caller, profile, "sandbox_init_from_pid", true);
++	}
++	if (source != PROC_NULL) {
++		proc_rele(source);
++	}
++}
++
++static void
++sweet_sandbox_cred_label_associate_fork(__unused kauth_cred_t cred, proc_t child)
++{
++	proc_t parent = current_proc();
++	struct sweet_sb_proc *entry;
++	uint64_t parent_id, child_id;
++
++	if (sweet_sbx_mode == 0 || parent == PROC_NULL || child == PROC_NULL) {
++		return;
++	}
++	parent_id = proc_uniqueid(parent);
++	child_id = proc_uniqueid(child);
++	if (parent_id == child_id) {
++		return;
++	}
++	lck_mtx_lock(&sweet_sb_mtx);
++	entry = sweet_sb_lookup_locked(parent_id);
++	if (entry != NULL && sweet_sb_record_locked(child_id, entry->profile) == 0) {
++		sweet_sb_total++;
++	}
++	lck_mtx_unlock(&sweet_sb_mtx);
++}
++
++static void
++sweet_sb_mark_app(proc_t p)
++{
++	static bool full_reported;
++	unsigned apps = 0;
++	vnode_t vp = proc_getexecutablevnode(p);
++	char *path;
++	int len = MAXPATHLEN, error;
++	bool app;
++
++	if (vp == NULLVP) {
++		return;
++	}
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	app = path != NULL && vn_getpath(vp, path, &len) == 0 && sweet_sb_app_path(path);
++	vnode_put(vp);
++	if (app) {
++		lck_mtx_lock(&sweet_sb_mtx);
++		error = sweet_sb_record_replace_locked(proc_uniqueid(p), "container");
++		if (error == 0) {
++			sweet_sb_total++;
++		}
++		if (error != ENOSPC) {
++			apps = ++sweet_sb_app_total;
++		}
++		lck_mtx_unlock(&sweet_sb_mtx);
++		if (error == ENOSPC && !full_reported) {
++			full_reported = true;
++			printf("SWEET Sandbox: table full (%d): app %s[%d] not tracked\n",
++			    SWEET_SB_MAX_PROCS, p->p_comm, proc_getpid(p));
++		}
++		if (apps != 0 && (apps & (apps - 1)) == 0) {
++			printf("SWEET Sandbox: sandboxed app %s[%d], profile container (%u apps)\n",
++			    p->p_comm, proc_getpid(p), apps);
++		}
++	}
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++}
++
++static void
++sweet_sandbox_proc_notify_exec_complete(proc_t p)
++{
++	char profile[SWEET_SB_PROFILE_MAX];
++	CS_GenericBlob *xmlblob = NULL;
++	void *ent = NULL;
++	void *blob = NULL;
++	size_t length = 0;
++
++	if (sweet_sbx_mode == 0 || p == PROC_NULL) {
++		return;
++	}
++	ent = sweet_proc_entitlements(p);
++	if (ent != NULL && sweet_entitlements_copy_xml(ent, &xmlblob) && xmlblob != NULL) {
++		size_t blen = (size_t)OSSwapBigToHostInt32(xmlblob->length);
++		bool got = blen > sizeof(CS_GenericBlob) &&
++		    sweet_sb_seatbelt_profile(xmlblob->data, blen - sizeof(CS_GenericBlob),
++		    profile, sizeof(profile));
++		kfree_data(xmlblob, blen);
++		if (got) {
++			sweet_sb_mark(p, profile, "seatbelt-profiles at exec", false);
++			return;
++		}
++	} else if (cs_entitlements_blob_get(p, &blob, &length) == 0 && blob != NULL &&
++	    length > sizeof(CS_GenericBlob) &&
++	    sweet_sb_seatbelt_profile(((const CS_GenericBlob *)blob)->data,
++	    length - sizeof(CS_GenericBlob), profile, sizeof(profile))) {
++		sweet_sb_mark(p, profile, "seatbelt-profiles at exec", false);
++		return;
++	}
++	if (sweet_sbx_mode != 1) {
++		sweet_sb_mark_app(p);
++	}
++}
++
++static void
++sweet_sandbox_proc_notify_exit(proc_t p)
++{
++	if (p == PROC_NULL) {
++		return;
++	}
++	lck_mtx_lock(&sweet_sb_mtx);
++	sweet_sb_forget_locked(proc_uniqueid(p));
++	lck_mtx_unlock(&sweet_sb_mtx);
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -411,7 +1043,7 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
+-	case 4: {       /* container path (audit token / pid) */
++	case SWEET_SB_SYSCALL_CONTAINER_PATH: {
+ 		struct {
+ 			int64_t  pid;
+ 			uint64_t pidversion;
+@@ -426,7 +1058,13 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 			return EINVAL;
+ 		}
+ 		char path[256];
+-		if (!sweet_sandbox_get_container(p, ca.pid, ca.pidversion, ca.flags, path, sizeof(path))) {
++		bool found = sweet_sandbox_get_container(p, ca.pid, ca.pidversion, ca.flags, path, sizeof(path));
++		if (!found) {
++			int tpid = (ca.pid > 0 && ca.pid <= 0x7fffffff) ? (int)(int32_t)ca.pid : proc_pid(p);
++			found = sweet_sb_container_from_stack(tpid, (int)(int32_t)ca.pidversion,
++			    (ca.flags & 1ULL) != 0, path, sizeof(path));
++		}
++		if (!found) {
+ 			return ENOENT;
+ 		}
+ 		size_t len = strlen(path) + 1;
+@@ -443,40 +1081,25 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 		}
+ 		return err;
+ 	}
+-	case 5: {       /* extension issue */
+-		struct {
+-			uint64_t ext_class;
+-			uint64_t type;
+-			uint64_t data;
+-			uint64_t flags;
+-			uint64_t out_buf;
+-			int64_t  pid;
+-			uint64_t reserved;
+-		} ia;
+-		if (copyin(arg, &ia, sizeof(ia)) != 0) {
+-			return EFAULT;
+-		}
+-		if (!ia.out_buf) {
+-			return EINVAL;
+-		}
+-		static const char tok[] = "sweet-ext-token";
+-		return copyout(tok, (user_addr_t)ia.out_buf, sizeof(tok));
+-	}
+-	case 6: {       /* extension consume */
+-		struct {
+-			uint64_t token_ptr;
+-			uint64_t token_len;
+-			uint64_t out_handle_ptr;
+-		} ea;
+-		if (copyin(arg, &ea, sizeof(ea)) != 0) {
+-			return EFAULT;
+-		}
+-		if (!ea.out_handle_ptr) {
+-			return EINVAL;
++	case SWEET_SB_SYSCALL_EXT_ISSUE:
++		return sweet_sb_issue(arg);
++	case SWEET_SB_SYSCALL_EXT_CONSUME:
++		return sweet_sb_consume(arg);
++	case SWEET_SB_SYSCALL_CHECK:
++		return sweet_sbx_mode != 0 ? sweet_sb_check(p, arg) : 0;
++	case SWEET_SB_SYSCALL_STATE_FLAG:
++		return sweet_sbx_mode != 0 ? sweet_sb_state_flag(p, arg) : 0;
++	case SWEET_SB_SYSCALL_REF_RETAIN:
++		return sweet_sbx_mode != 0 ? sweet_sb_reference_retain(arg) : 0;
++	case SWEET_SB_SYSCALL_REF_RELEASE:
++		return 0;
++	case SWEET_SB_SYSCALL_SET_PROFILE:
++	case SWEET_SB_SYSCALL_SET_BUILTIN:
++	case SWEET_SB_SYSCALL_INIT_FROM_PID:
++		if (sweet_sbx_mode != 0) {
++			sweet_sb_apply(p, call, arg);
+ 		}
+-		uint64_t handle = 1;
+-		return copyout(&handle, (user_addr_t)ea.out_handle_ptr, sizeof(handle));
+-	}
++		return 0;
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+@@ -490,11 +1113,56 @@ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 
+ /*
+  * Privileges for non-root processes come from MAC policies (priv_check_cred
+- * -> mac_priv_grant); on iOS Sandbox/AMFI grant them. Without a grant UIKit
+- * apps die in CoreAnimation setup: work_interval_create(CA_CLIENT) needs
+- * PRIV_WORK_INTERVAL ("Failed to create work interval", SpringBoard).
+- * Grant that one; log the first denial of each other privilege per process.
++ * -> mac_priv_grant). Retain SWEET's unconditional baseline grants and add
++ * the 40-entry entitlement-backed privilege table (boot-arg privs=1 default).
+  */
++static const struct {
++	int priv;
++	const char *entitlement;
++} sweet_sandbox_privileges[] = {
++	{ PRIV_PROC_UUID_POLICY, "com.apple.private.kernel.uuid-policy" },
++	{ PRIV_GLOBAL_PROC_INFO, "com.apple.private.kernel.global-proc-info" },
++	{ PRIV_SYSTEM_OVERRIDE, "com.apple.private.kernel.system-override" },
++	{ PRIV_HW_DEBUG_DATA, "com.apple.private.kernel.hw-debug-data" },
++	{ PRIV_SELECTIVE_FORCED_IDLE, "com.apple.private.kernel.selective-forced-idle" },
++	{ PRIV_DARKBOOT, "com.apple.private.kernel.darkboot" },
++	{ PRIV_AUDIO_LATENCY, "com.apple.private.kernel.audio_latency" },
++	{ PRIV_KTRACE_BACKGROUND, "com.apple.private.kernel.ktrace-background" },
++	{ PRIV_SETPRIORITY_DARWIN_ROLE, "com.apple.private.kernel.setpriority-darwin-role" },
++	{ PRIV_PACKAGE_EXTENSIONS, "com.apple.private.kernel.set-package-extensions" },
++	{ PRIV_TRIM_ACTIVE_FILE, "com.apple.private.apfs.trim-active-file" },
++	{ PRIV_PROC_CPUMON_OVERRIDE, "com.apple.private.kernel.override-cpumon" },
++	{ PRIV_VM_PRESSURE, "vm-pressure-level" },
++	{ PRIV_VM_JETSAM, "com.apple.private.kernel.jetsam" },
++	{ PRIV_NET_PRIVILEGED_TRAFFIC_CLASS, "com.apple.private.network.privileged-traffic-class" },
++	{ PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
++	{ PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control" },
++	{ PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics" },
++	{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
++	{ PRIV_NET_RESTRICTED_AWDL, "com.apple.private.network.awdl.restricted" },
++	{ PRIV_NET_QOSMARKING_POLICY_OVERRIDE, "com.apple.private.network.qos-marking-policy-override" },
++	{ PRIV_NET_RESTRICTED_MULTIPATH_EXTENDED, "com.apple.developer.networking.multipath_extended" },
++	{ PRIV_NET_RESTRICTED_ROUTE_NC_READ, "com.apple.developer.networking.route_nc_read" },
++	{ PRIV_NET_VALIDATED_RESOLVER, "com.apple.private.validated-resolver" },
++	{ PRIV_NET_CUSTOM_PROTOCOL, "com.apple.developer.networking.custom-protocol" },
++	{ PRIV_NET_PRIVILEGED_NECP_DROP_ALL_BYPASS, "com.apple.private.necp.drop_all_bypass" },
++	{ PRIV_NET_PRIVILEGED_IPSEC_WAKE_PACKET, "com.apple.private.network.ipsec-wake-packet" },
++	{ PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port" },
++	{ PRIV_NETINET_TCP_KA_OFFLOAD, "com.apple.developer.networking.tcp_ka_offload" },
++	{ PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe" },
++	{ PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe" },
++	{ PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if" },
++	{ PRIV_SKYWALK_REGISTER_FLOW_SWITCH, "com.apple.private.skywalk.register-flow-switch" },
++	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
++	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++	{ PRIV_VFS_OPEN_BY_ID, "com.apple.private.vfs.open-by-id" },
++	{ PRIV_VFS_MOVE_DATA_EXTENTS, "com.apple.private.vfs.move-data-extents" },
++	{ PRIV_VFS_SNAPSHOT, "com.apple.private.vfs.snapshot" },
++	{ PRIV_VFS_DATALESS_RESOLVER, "com.apple.private.vfs.dataless-resolver" },
++	{ PRIV_VFS_SETSIZE, "com.apple.private.vfs.setsize" },
++};
++static TUNABLE(uint32_t, sweet_privs_by_entitlement, "privs", 1);
++
+ #define SWEET_PRIV_LOG_MAX      64
+ static struct {
+ 	int  priv;
+@@ -503,7 +1171,7 @@ static struct {
+ static int sweet_priv_logged_count;
+ 
+ static int
+-sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++sweet_sandbox_priv_grant(kauth_cred_t cred, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
+ 	    priv == PRIV_ADJTIME ||
+@@ -512,6 +1180,18 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ 	    (priv >= 12000 && priv <= 12015)) {
+ 		return 0;
+ 	}
++	proc_t proc = current_proc();
++	if (sweet_privs_by_entitlement && proc != PROC_NULL && cred == kauth_cred_get()) {
++		for (unsigned i = 0; i < sizeof(sweet_sandbox_privileges) / sizeof(sweet_sandbox_privileges[0]); i++) {
++			if (sweet_sandbox_privileges[i].priv == priv) {
++				if (sweet_entitlements_bool(sweet_proc_entitlements(proc),
++				    sweet_sandbox_privileges[i].entitlement)) {
++					return 0;
++				}
++				break;
++			}
++		}
++	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < sweet_priv_logged_count; i++) {
+@@ -530,8 +1210,11 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ }
+ 
+ static const struct mac_policy_ops sweet_sandbox_mac_ops = {
++	.mpo_cred_label_associate_fork = sweet_sandbox_cred_label_associate_fork,
+ 	.mpo_policy_syscall = sweet_sandbox_syscall,
+ 	.mpo_priv_grant = sweet_sandbox_priv_grant,
++	.mpo_proc_notify_exec_complete = sweet_sandbox_proc_notify_exec_complete,
++	.mpo_proc_notify_exit = sweet_sandbox_proc_notify_exit,
+ };
+ 
+ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+diff --git a/bsd/sweet_hfs/core/hfs_readwrite.c b/bsd/sweet_hfs/core/hfs_readwrite.c
+index 6a182c4..fc6c7d0 100644
+--- a/bsd/sweet_hfs/core/hfs_readwrite.c
++++ b/bsd/sweet_hfs/core/hfs_readwrite.c
+@@ -49,6 +49,8 @@
+ #include <sys/fsctl.h>
+ #include <sys/ubc.h>
+ #include <sys/fsevents.h>
++#include <sys/xattr.h>
++#include <pexpert/pexpert.h>
+ #include <uuid/uuid.h>
+ 
+ #include <libkern/OSDebug.h>
+@@ -1650,6 +1652,98 @@ out_unlock:
+ 	return 0;
+ }
+ 
++/*
++ * Emulate APFS private 'J' sync-root fsctls on HFS+ for iOS 16 FPFS (libfssync /
++ * Files.app "On My iPhone" LocalStorageFileProvider):
++ *   _IOW('J', 72, uint32_t)  mark/unmark directory as sync root  (fpfs_fset_syncroot)
++ *   _IOR('J', 72, uint32_t)  query sync-root mark                (fpfs_fget_syncroot)
++ *   _IOR('J', 74, uint64_t)  nearest ancestor sync-root file id  (fpfs_fget_parent_syncroot)
++ * Other 'J' commands return ENOTSUP (volume unsupported) rather than ENOTTY.
++ * Boot-arg hfs_fpfs=0 restores legacy ENOTTY for all 'J' commands.
++ */
++extern int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
++extern int vn_setxattr(vnode_t, const char *, uio_t, int, vfs_context_t);
++extern int vn_removexattr(vnode_t, const char *, int, vfs_context_t);
++#define HFS_SYNCROOT_XATTR          "com.apple.hakios.syncroot"
++#define HFS_APFSIOC_SYNCROOT_SET    _IOW('J', 72, uint32_t)
++#define HFS_APFSIOC_SYNCROOT_GET    _IOR('J', 72, uint32_t)
++#define HFS_APFSIOC_PARENT_SYNCROOT _IOR('J', 74, uint64_t)
++
++static int
++hfs_is_syncroot(vnode_t vp, vfs_context_t ctx)
++{
++	size_t size = 0;
++
++	if (!vnode_isdir(vp)) {
++		return 0;
++	}
++	return vn_getxattr(vp, HFS_SYNCROOT_XATTR, NULL, &size, XATTR_NOSECURITY, ctx) == 0;
++}
++
++static int
++hfs_apfs_fsctl(vnode_t vp, u_long command, caddr_t data, vfs_context_t ctx)
++{
++	static int enabled = -1;
++
++	if (enabled < 0) {
++		int value = 1;
++		(void)PE_parse_boot_argn("hfs_fpfs", &value, sizeof(value));
++		enabled = (value != 0);
++	}
++	if (!enabled) {
++		return ENOTTY;
++	}
++	if (command == HFS_APFSIOC_SYNCROOT_GET) {
++		*(uint32_t *)data = hfs_is_syncroot(vp, ctx) ? 1 : 0;
++		return 0;
++	}
++	if (command == HFS_APFSIOC_SYNCROOT_SET) {
++		int error;
++
++		if (!vnode_isdir(vp)) {
++			return ENOTDIR;
++		}
++		if (*(uint32_t *)data == 0) {
++			error = vn_removexattr(vp, HFS_SYNCROOT_XATTR, XATTR_NOSECURITY, ctx);
++			return error == ENOATTR ? 0 : error;
++		}
++		uint8_t one = 1;
++		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++		if (uio == NULL) {
++			return ENOMEM;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(&one), sizeof(one));
++		error = vn_setxattr(vp, HFS_SYNCROOT_XATTR, uio, XATTR_NOSECURITY, ctx);
++		uio_free(uio);
++		return error;
++	}
++	if (command == HFS_APFSIOC_PARENT_SYNCROOT) {
++		vnode_t cur = vnode_getparent(vp);
++		uint64_t found = 0;
++
++		for (int depth = 0; cur != NULLVP && depth < 256; depth++) {
++			vnode_t up;
++
++			if (hfs_is_syncroot(cur, ctx)) {
++				found = VTOC(cur)->c_fileid;
++				break;
++			}
++			if (vnode_isvroot(cur)) {
++				break;
++			}
++			up = vnode_getparent(cur);
++			vnode_put(cur);
++			cur = up;
++		}
++		if (cur != NULLVP) {
++			vnode_put(cur);
++		}
++		*(uint64_t *)data = found;
++		return 0;
++	}
++	return ENOTSUP;
++}
++
+ /*
+  * Control filesystem operating characteristics.
+  */
+@@ -1709,6 +1803,10 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
+ 	}
+ #endif /* CONFIG_PROTECT */
+ 
++	if (IOCGROUP((u_long)ap->a_command) == 'J') {
++		return hfs_apfs_fsctl(vp, (u_long)ap->a_command, ap->a_data, context);
++	}
++
+ 	switch (ap->a_command) {
+ 
+ 	case HFSIOC_GETPATH:
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 17f82e6..d020036 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -12903,6 +12903,16 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		/* Allow Files / FPFS to browse non-APFS volumes whose FS lacks sync-root ioctls. */
++		if (error == ENOTTY && (cmd == _IOR('J', 72, uint32_t) || cmd == _IOR('J', 74, uint64_t))) {
++			int enabled = 1;
++
++			(void)PE_parse_boot_argn("hfs_fpfs", &enabled, sizeof(enabled));
++			if (enabled != 0) {
++				bzero(data, size);
++				error = 0;
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4a06407..7f198df 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -555,7 +555,12 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
+-static uint32_t         gSleepDisabledFlag = 0;
++/*
++ * Prevent powerd from triggering IOCPUSleepKernel() on platforms without
++ * CPU quiesce/suspend support (keeps system awake with display off so side
++ * button or touch wakes cleanly). Boot-arg syssleep=1 restores stock behavior.
++ */
++static uint32_t         gSleepDisabledFlag = 1;
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -1587,6 +1592,13 @@ IOPMrootDomain::start( IOService * nub )
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ 	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
++	{
++		uint32_t syssleep = 0;
++
++		if (PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) && syssleep) {
++			gSleepDisabledFlag = 0;
++		}
++	}
+ 	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
+ 	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
+ 	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 8829b87..f0945f0 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -41,13 +41,19 @@ enum {
+ 	kAKSLockBag          = 13,
+ 	kAKSGetSystem        = 14,
+ 	kAKSGetDeviceState   = 17,
+-	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
++	kAKSGetBagUUID       = 0x17,    /* 23: 16-byte keybag UUID */
+ 	kAKSAssertHold       = 26,
+ 	kAKSAssertDrop       = 27,
++	kAKSGetConfiguration = 0x1f,    /* 31: DER device lock configuration */
++	kAKSLockDeviceNow    = 0x20,    /* 32: immediate lock no-op */
++	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
++	kAKSGeneration       = 0x28,    /* 40: bag generation counter */
+ 	kAKSUnloadSessionBags = 55,
++	kAKSAssertPromote    = 0x64,    /* 100: assertion promote no-op */
++	kAKSAssertConsume    = 101,     /* aks_assert_consume */
+ 	kAKSNotifyStateSet   = 102,
+ 	kAKSNotifyStateIsSet = 103,
+-	kAKSAssertConsume    = 101,     /* aks_assert_consume */
++	kAKSPrewarm          = 0x73,    /* 115: prewarm no-op */
+ };
+ 
+ /* The system (device) bag handle. */
+@@ -104,12 +110,17 @@ static IOReturn
+ sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ {
+ 	if (args->structureOutputDescriptor != NULL) {
+-		if (len > args->structureOutputDescriptor->getLength()) {
++		IOMemoryDescriptor *out = args->structureOutputDescriptor;
++		if (len > out->getLength()) {
+ 			return kIOReturnNoSpace;
+ 		}
+-		args->structureOutputDescriptor->writeBytes(0, buf, len);
+-		args->structureOutputDescriptorSize = len;
+-		return kIOReturnSuccess;
++		IOReturn ret = out->prepare();
++		if (ret == kIOReturnSuccess) {
++			out->writeBytes(0, buf, len);
++			out->complete();
++			args->structureOutputDescriptorSize = len;
++		}
++		return ret;
+ 	}
+ 	if (args->structureOutput == NULL || len > args->structureOutputSize) {
+ 		return kIOReturnNoSpace;
+@@ -163,6 +174,19 @@ sweet_aks_device_state(IOExternalMethodArguments *args)
+ 	return sweet_aks_struct_out(args, buf, n);
+ }
+ 
++static IOReturn
++sweet_aks_configuration(IOExternalMethodArguments *args)
++{
++	uint8_t buf[64];
++	uint32_t n = 2;
++	n += sweet_aks_der_pair(buf + n, "bd", 0);
++	n += sweet_aks_der_pair(buf + n, "gp", 0);
++	n += sweet_aks_der_pair(buf + n, "mua", 10);
++	buf[0] = 0x31;
++	buf[1] = (uint8_t)(n - 2);
++	return sweet_aks_struct_out(args, buf, n);
++}
++
+ static uint64_t gSweetAksNotifyState = 0;
+ 
+ static uint32_t
+@@ -194,11 +218,34 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSLockBag:
+ 	case kAKSAssertHold:
+ 	case kAKSAssertDrop:
++	case kAKSAssertPromote:
+ 	case kAKSAssertConsume:
++	case kAKSPrewarm:
+ 	case kAKSUnloadSessionBags:
+ 	case 8:     /* kAKSLockDevice / state assertion no-op on unlocked dev node */
+-	case 32:    /* kAKSConfigBackoff / unlock policy query no-op */
++	case kAKSLockDeviceNow:
++		args->scalarOutputCount = 0;
++		break;
++	case kAKSGeneration:
++		if (out_scalars >= 1) {
++			args->scalarOutput[0] = 0;
++			args->scalarOutputCount = 1;
++		} else {
++			args->scalarOutputCount = 0;
++		}
++		break;
++	case kAKSGetBagUUID: {
++		static const uint8_t bag_uuid[16] = {
++			0x75, 0x67, 0x67, 0x2d, 0x73, 0x77, 0x65, 0x65,
++			0x74, 0x2d, 0x6b, 0x65, 0x79, 0x62, 0x61, 0x67,
++		};
+ 		args->scalarOutputCount = 0;
++		ret = sweet_aks_struct_out(args, bag_uuid, sizeof(bag_uuid));
++		break;
++	}
++	case kAKSGetConfiguration:
++		args->scalarOutputCount = 0;
++		ret = sweet_aks_configuration(args);
+ 		break;
+ 	case kAKSNotifyStateSet:
+ 		gSweetAksNotifyState = in_scalars > 0 ? args->scalarInput[0] : 1;
+@@ -253,6 +300,9 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+ 		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+ 	}
++	if (ret == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL) {
++		releaseAsyncReference64(args->asyncReference);
++	}
+ 	return ret;
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/UggWiFiNub.cpp b/iokit/Kernel/arm/UggWiFiNub.cpp
+index b67c5f4..fdda6c9 100644
+--- a/iokit/Kernel/arm/UggWiFiNub.cpp
++++ b/iokit/Kernel/arm/UggWiFiNub.cpp
+@@ -80,12 +80,46 @@ ugg_wifi_set_iface_props(IOService *svc, const uint8_t mac[6])
+ 	}
+ }
+ 
++static void
++ugg_wifi_set_dt_mac(const uint8_t mac[6], bool overwrite)
++{
++	IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
++	if (wlan == NULL) {
++		IORegistryEntry *armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
++		if (armio != NULL) {
++			IORegistryEntry *node = OSTypeAlloc(IORegistryEntry);
++			if (node != NULL && node->init((OSDictionary *)NULL)) {
++				node->setName("wlan");
++				if (node->attachToParent(armio, gIODTPlane)) {
++					wlan = node;
++				} else {
++					node->release();
++				}
++			} else if (node != NULL) {
++				node->release();
++			}
++			armio->release();
++		}
++	}
++	if (wlan != NULL) {
++		if (overwrite || wlan->getProperty("local-mac-address") == NULL) {
++			OSData *md = OSData::withBytes(mac, 6);
++			if (md != NULL) {
++				wlan->setProperty("local-mac-address", md);
++				md->release();
++			}
++		}
++		wlan->release();
++	}
++}
++
+ static void
+ ugg_wifi_publish_ioreg(const uint8_t mac[6])
+ {
+ 	if (ugg_wifi_ioreg_published || mac == NULL) {
+ 		return;
+ 	}
++	ugg_wifi_set_dt_mac(mac, true);
+ 	IOService *provider = NULL;
+ 	IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
+ 	if (wlan != NULL) {
+@@ -137,6 +171,10 @@ ugg_wifi_publish_ioreg(const uint8_t mac[6])
+ void
+ ugg_wifi_ioreg_init(void)
+ {
++	/* Populate /arm-io/wlan local-mac-address early so MobileGestalt/lsd
++	 * never stalls 5s waiting for WCNSS firmware probe during early boot. */
++	static const uint8_t early_mac[6] = { 0x02, 0x00, 0x75, 0x67, 0x67, 0x01 };
++	ugg_wifi_set_dt_mac(early_mac, false);
+ 	ugg_wifi_register_ioreg(ugg_wifi_publish_ioreg);
+ }
+ 
