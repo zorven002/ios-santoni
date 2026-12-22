@@ -96,7 +96,7 @@ index 64d4e6b..fadc839 100644
      IOLog("SANTONI GPU: graphics transport registered; waits for owned VM; raster=%u GLES-requested=%u renderer=%u lazy_inv=%u\n",gfx.raster_enabled,gfx.gles_enabled,gfx.renderer_enabled,gfx.core.lazy_inv?1u:0u);
      return true;
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 6ea153b..fbe9ba7 100644
+index 6ea153b..e5d42fa 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -67,6 +67,14 @@ enum {
@@ -114,16 +114,7 @@ index 6ea153b..fbe9ba7 100644
  };
  
  enum {
-@@ -615,12 +623,76 @@ IOCoreSurfaceRoot::start(IOService *provider)
- 		return false;
- 	}
- 	sweet_surface_init_lock();
-+	if (gSweetEventLock == NULL) {
-+		gSweetEventLock = IOLockAlloc();
-+	}
- 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
- 	registerService();
- 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
+@@ -621,6 +629,78 @@ IOCoreSurfaceRoot::start(IOService *provider)
  	return true;
  }
  
@@ -158,6 +149,17 @@ index 6ea153b..fbe9ba7 100644
 +static IOLock *gSweetEventLock;
 +static uint64_t gSweetEventTraceIDs;
 +
++static void
++sweet_event_init_lock(void)
++{
++	if (gSweetEventLock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &gSweetEventLock)) {
++			IOLockFree(lock);
++		}
++	}
++}
++
 +static SweetSharedEventObj *
 +sweet_event_create(void)
 +{
@@ -191,7 +193,7 @@ index 6ea153b..fbe9ba7 100644
  class IOSurfaceRootUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
  
-@@ -636,6 +708,24 @@ class IOSurfaceRootUserClient : public IOUserClient {
+@@ -636,8 +716,26 @@ class IOSurfaceRootUserClient : public IOUserClient {
  	IOReturn wrapClient(uint32_t selector, IOExternalMethodArguments *args);
  	IOReturn valueCall(uint32_t selector, IOExternalMethodArguments *args);
  	IOReturn bulkAttachments(IOExternalMethodArguments *args);
@@ -209,14 +211,16 @@ index 6ea153b..fbe9ba7 100644
 +	SweetSharedEventObj *eventFromPort(uint64_t port);
 +	mach_vm_address_t eventAddress(SweetSharedEventObj *ev);
 +	void eventsClose(void);
+ 
+ public:
 +	io_user_reference_t *eventListenerRef(uint64_t listener);
 +	static void eventSendResult(io_user_reference_t *ref, io_user_reference_t *result, UInt32 count) {
 +		sendAsyncResult64(ref, kIOReturnSuccess, result, count);
 +	}
- 
- public:
  	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
-@@ -677,6 +767,8 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -677,6 +775,8 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
  		return false;
  	}
  	fTask = owningTask;
@@ -225,7 +229,7 @@ index 6ea153b..fbe9ba7 100644
  	fLock = IOLockAlloc();
  	fRefs = OSArray::withCapacity(16);
  	fZombies = OSArray::withCapacity(16);
-@@ -698,6 +790,7 @@ IOSurfaceRootUserClient::free()
+@@ -698,6 +798,7 @@ IOSurfaceRootUserClient::free()
  IOReturn
  IOSurfaceRootUserClient::clientClose(void)
  {
@@ -233,7 +237,7 @@ index 6ea153b..fbe9ba7 100644
  	IOLockLock(fLock);
  	fRefs->flushCollection();
  	if (fZombies != NULL) {
-@@ -1421,6 +1514,18 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -1421,6 +1522,21 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		sweet_surf_log_once("sel", selector);
  		return ret;
  	}
@@ -245,14 +249,17 @@ index 6ea153b..fbe9ba7 100644
 +	case kSweetSurfaceEventRemoveListener:
 +	case kSweetSurfaceEventSignalSurface:
 +	case kSweetSurfaceEventWait:
-+		if (gSweetSurfEvents && gSweetEventLock != NULL) {
-+			return eventMethod(selector, args);
++		if (gSweetSurfEvents) {
++			sweet_event_init_lock();
++			if (gSweetEventLock != NULL) {
++				return eventMethod(selector, args);
++			}
 +		}
 +		return kIOReturnUnsupported;
  	case kSweetSurfaceCreatePort: {
  		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
  		if (s == NULL || args->scalarOutputCount < 1) {
-@@ -1459,6 +1564,248 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -1459,6 +1575,248 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  	}
  }
  
