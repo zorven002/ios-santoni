@@ -1,0 +1,1801 @@
+Subject: [PATCH 0276] ugg/v86: MSM8940 DSI0 8-bit DCS 0x51 brightness, 3s battery AdapterDetails, ChipIdea ULPI/EP0 fixes, and Apple 05ac:12a8 usbmux
+
+1. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Wire MSM8940 DSI0 (0x01a94000) 8-bit DCS 0x51 (1..255) backlight on ugg
+     under async IOWorkLoop/IOTimerEventSource (opt-out uggbl=0; safe 3-timeout
+     disable if DSI0 never answers; keeps video mode alive; respects sweetfb_stayon=1).
+   - Publish AppleARMBacklight matching CoreBrightness legacy contract
+     (backlight-control=true, IODisplayParameters brightness min=0 max=255,
+     16.16 backlight-calibration-parameters; NO new-backlight-architecture,
+     NO digital-dimming-min-nits).
+   - Add SYSCTL_NODE(_kern, ugg) and RW kern.ugg.bl_level sysctl.
+2. iokit/Kernel/arm/SweetBattery.cpp:
+   - Poll BQ27426+BQ25601 every 3s (was 10s) and publish AdapterDetails.
+3. iokit/Kernel/arm/UggUSBMux.cpp + iokit/conf/files.arm64:
+   - Port munch's AppleUSBDeviceMux IOService sending messageClients(0xe3ff8201, 1/0).
+4. bsd/dev/ugg_usb.c:
+   - Apply ugg-pristine.dtb ULPI init (0x81=0x38, ULPI_MISC_A_SET 0x97=0x03).
+   - Fix EP0 SETUP race (wait SETUPSTAT clear, prime status OUT ZLP on IN complete,
+     verify ENDPTPRIME/ENDPTSTAT, constrain DMA < 4 GiB via atop_64(0xfffff000ULL)).
+   - Add uggusb=3 Apple 05ac:12a8 usbmux bulk gadget, /dev/ugg-usb with exact
+     HAKIOS_USB_{IPHONE,HOST,GENERATION,NOTE,REATTACH} ioctls, and kern.ugg.usb_mode/amds.
+
+diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
+index fa5ecfb..ff4ebe5 100644
+--- a/bsd/dev/ugg_usb.c
++++ b/bsd/dev/ugg_usb.c
+@@ -1,21 +1,34 @@
+ /*
+  * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) ChipIdea HS-USB OTG device driver.
+  *
+- * Hardware (verified from xiaomi,ugg live DTB & Qualcomm GCC MSM8937/8940):
++ * Hardware (verified from ugg-pristine.dtb & Qualcomm GCC MSM8937/8940):
+  *   - GCC USB_HS block: 0x01841000 (BCR 0x00, SYSTEM_CBCR 0x04, AHB_CBCR 0x08,
+  *                                   SYSTEM_CMD_RCGR 0x10, SYSTEM_CFG_RCGR 0x14)
+  *   - ChipIdea OTG core: 0x078db000 (size 0x400)
++ *   - ULPI PHY init from ugg-pristine.dtb: qcom,hsusb-otg-phy-init-seq = <0x38 0x81>,
++ *     qcom,dp-manual-pullup (ULPI_MISC_A_SET 0x97 = VBUSVLDEXT|VBUSVLDEXTSEL 0x03).
+  *
+  * Boot-arg uggusb:
+  *   0 (default): inert
+  *   1: read-only GCC + ChipIdea register snapshot
+  *   2: polled device-mode CDC-ECM Ethernet interface ue0 (192.168.7.2/24)
++ *   3: Apple iPhone 05ac:12a8 usbmux bulk gadget + /dev/ugg-usb + AppleUSBDeviceMux
++ *      (pairs with ugg-usbmux daemon; usb_gadget=3 enables Windows AMDS reattach)
+  */
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/fcntl.h>
++#include <sys/filio.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/select.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <kern/sched_prim.h>
+@@ -39,8 +52,25 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern int hakios_usbmux_publish(void);
++extern void hakios_usbmux_host(bool connected);
+ void ugg_usb_start(void);
+ 
++/* /dev/ugg-usb ioctl contract matching ugg-usbmux (hakios-xiaomi-munch ABI) */
++struct ugg_usb_iphone {
++	char serial[48];
++};
++struct ugg_usb_note {
++	char text[160];
++};
++#define HAKIOS_USB_IPHONE       _IOW('u', 2, struct ugg_usb_iphone)
++#define HAKIOS_USB_HOST         _IOW('u', 3, int)
++#define HAKIOS_USB_GENERATION   _IOR('u', 4, uint32_t)
++#define HAKIOS_USB_NOTE         _IOW('u', 5, struct ugg_usb_note)
++#define HAKIOS_USB_REATTACH     _IO('u', 6)
++
++#define UGG_AMDS_RECONNECT_LIMIT 4u
++
+ /* GCC USB_HS clock registers (base 0x01841000 = GCC 0x01800000 + 0x41000) */
+ #define UGG_GCC_USB_PA          0x01841000u
+ #define UGG_GCC_USB_SIZE        0x1000u
+@@ -78,11 +108,17 @@ void ugg_usb_start(void);
+ #define CI_ENDPTCTRL(n)         (0x1c0u + 4u * (n))
+ #define CI_HS_PHY_CTRL          0x240u
+ 
+-/* GENCONFIG_2 / ULPI bits */
++/* GENCONFIG_2 / ULPI bits & registers */
+ #define GEN2_SESS_VLD_CTRL_EN   (1u << 7)
+ #define ULPI_WAKEUP             (1u << 31)
+ #define ULPI_RUN                (1u << 30)
+ #define ULPI_WRITE              (1u << 29)
++#define ULPI_FUNC_CTRL          0x04u
++#define ULPI_OTG_CTRL           0x0au
++#define ULPI_HS_TX_TUNE         0x81u
++#define ULPI_MISC_A             0x96u
++#define ULPI_MISC_A_SET         0x97u
++#define ULPI_MISC_A_VBUSVLD     0x03u   /* VBUSVLDEXT | VBUSVLDEXTSEL */
+ 
+ /* USBCMD bits */
+ #define USBCMD_RS               (1u << 0)
+@@ -121,7 +157,7 @@ void ugg_usb_start(void);
+ #define DTD_IOC                 (1u << 15)
+ 
+ struct ci_dqh {
+-	uint32_t cap;           /* [26:16] max_pkt, [29] ZLT, [15] IOS */
++	uint32_t cap;           /* [26:16] max_pkt, [29] ZLT (1=disable), [15] IOS */
+ 	uint32_t current_dtd;
+ 	uint32_t next_dtd;
+ 	uint32_t token;
+@@ -142,15 +178,15 @@ _Static_assert(sizeof(struct ci_dqh) == 64, "ci_dqh size");
+ _Static_assert(sizeof(struct ci_dtd) == 64, "ci_dtd size");
+ 
+ /*
+- * DMA layout inside a single 32 KiB physically contiguous allocation (< 4 GiB):
++ * DMA layout inside a single 64 KiB physically contiguous allocation (< 4 GiB):
+  *   0x0000 .. 0x07ff: 16 dQH entries (2 KiB aligned, EP0..7 OUT/IN)
+- *   0x0800 .. 0x09ff: 8 dTD slots (EP0 OUT/IN, EP1 OUT/IN, EP2 IN)
++ *   0x0800 .. 0x09ff: dTD slots (EP0 OUT/IN, EP1 OUT/IN, EP2 IN)
+  *   0x1000 .. 0x13ff: EP0 data buffer (1024 bytes)
+  *   0x1400 .. 0x143f: EP2 interrupt notification buffer (64 bytes)
+- *   0x2000 .. 0x2fff: EP1 bulk RX buffer (4096 bytes)
+- *   0x3000 .. 0x3fff: EP1 bulk TX buffer (4096 bytes)
++ *   0x2000 .. 0x3fff: EP1 bulk RX buffer (8192 bytes)
++ *   0x4000 .. 0x5fff: EP1 bulk TX buffer (8192 bytes)
+  */
+-#define UGG_DMA_SIZE            0x8000u
++#define UGG_DMA_SIZE            0x10000u
+ #define UGG_DQH_OFF             0x0000u
+ #define UGG_DTD_EP0_OUT         0x0800u
+ #define UGG_DTD_EP0_IN          0x0840u
+@@ -160,8 +196,10 @@ _Static_assert(sizeof(struct ci_dtd) == 64, "ci_dtd size");
+ #define UGG_BUF_EP0             0x1000u
+ #define UGG_BUF_NOTIFY          0x1400u
+ #define UGG_BUF_RX              0x2000u
+-#define UGG_BUF_TX              0x3000u
++#define UGG_BUF_TX              0x4000u
+ #define UGG_FRAME_MAX           2048u
++#define UGG_MUX_PKT_MAX         4096u
++#define UGG_RX_RING             65536u
+ 
+ /* Endpoint bitmasks for ENDPTPRIME / ENDPTFLUSH / ENDPTSTAT / ENDPTCOMPLETE */
+ #define EP_BIT_OUT(n)           (1u << (n))
+@@ -169,6 +207,9 @@ _Static_assert(sizeof(struct ci_dtd) == 64, "ci_dtd size");
+ 
+ #define UGG_TXQ                 32u
+ 
++static uint8_t uu_rx_ring[UGG_RX_RING];
++static uint8_t uu_tx_stage[UGG_MUX_PKT_MAX];
++
+ static struct {
+ 	vm_offset_t gcc;
+ 	vm_offset_t ci;
+@@ -176,20 +217,58 @@ static struct {
+ 	uint64_t    dma_pa;
+ 	int         mode;
+ 	bool        started;
++	bool        hw_ready;
++	bool        usb_amds;
++	bool        reattach_req;
++	unsigned    amds_reconnects;
+ 	bool        configured;
++	uint8_t     active_cfg;
+ 	bool        ip_configured;
+ 	uint8_t     data_alt;
+ 	uint32_t    ep0_expect_status_out;
+ 	uint32_t    ep0_expect_status_in;
++	uint32_t    ep0_need_in_zlp;
+ 	ifnet_t     ifp;
+ 	lck_mtx_t  *lock;
++	lck_mtx_t  *write_lock;
+ 	mbuf_t      txq[UGG_TXQ];
+ 	unsigned    txq_head, txq_count;
+ 	bool        tx_busy;
++	bool        tx_need_zlp;
+ 	bool        rx_armed;
+-	uint64_t    rx_frames, tx_frames, resets, setups;
++	uint32_t    generation;
++	uint32_t    rx_gen;
++	uint32_t    rx_head, rx_tail;
++	struct selinfo rsel, wsel;
++	int         wchan;
++	volatile bool mux_asked;
++	volatile int  mux_pid;
++	char        mux_serial[48];
++	bool        dev_node_ok;
++	volatile bool dev_open;
++	uint64_t    rx_frames, tx_frames, resets, setups, prime_misses;
+ } uu;
+ 
++SYSCTL_DECL(_kern_ugg);
++
++static int
++ugg_usb_mode_sysctl SYSCTL_HANDLER_ARGS
++{
++	int m = (uu.started && (uu.mode == 2 || (uu.mode == 3 && uu.dev_node_ok))) ? uu.mode : 0;
++	return sysctl_handle_int(oidp, &m, 0, req);
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, usb_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, ugg_usb_mode_sysctl, "I", "Active UGG ChipIdea USB device mode");
++
++static int
++ugg_usb_amds_sysctl SYSCTL_HANDLER_ARGS
++{
++	int a = (uu.mode == 3 && uu.usb_amds && uu.dev_node_ok) ? 1 : 0;
++	return sysctl_handle_int(oidp, &a, 0, req);
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, usb_amds, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, ugg_usb_amds_sysctl, "I", "UGG Windows AMDS USB profile");
++
+ static inline uint32_t
+ reg_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -237,6 +316,11 @@ uu_prime(unsigned ep, bool in, uint32_t dtd_off, uint32_t buf_off, uint32_t len)
+ 	uint32_t td_pa = (uint32_t)(uu.dma_pa + dtd_off);
+ 	uint32_t bit = in ? EP_BIT_IN(ep) : EP_BIT_OUT(ep);
+ 
++	/* Wait for any previous prime bit to settle before touching qH/dTD */
++	for (unsigned i = 0; i < 1000u && (reg_rd(uu.ci, CI_ENDPTPRIME) & bit); i++) {
++		__builtin_arm_yield();
++	}
++
+ 	if (len > 0) {
+ 		uu_sync(buf_off, (len + 63u) & ~63u);
+ 	}
+@@ -256,6 +340,21 @@ uu_prime(unsigned ep, bool in, uint32_t dtd_off, uint32_t buf_off, uint32_t len)
+ 	uu_sync((uint32_t)((vm_offset_t)qh - uu.dma), sizeof(*qh));
+ 
+ 	reg_wr(uu.ci, CI_ENDPTPRIME, bit);
++
++	/* Verify controller latched the prime bit or endpoint became active */
++	bool latched = false;
++	for (unsigned i = 0; i < 200u; i++) {
++		if ((reg_rd(uu.ci, CI_ENDPTPRIME) & bit) || (reg_rd(uu.ci, CI_ENDPTSTAT) & bit)) {
++			latched = true;
++			break;
++		}
++		__builtin_arm_yield();
++	}
++	if (!latched && ++uu.prime_misses <= 8u) {
++		printf("UGG USB: prime miss ep=%u %s len=%u (setupstat=%#x stat=%#x)\n",
++		    ep, in ? "IN" : "OUT", len,
++		    reg_rd(uu.ci, CI_ENDPTSETUPSTAT), reg_rd(uu.ci, CI_ENDPTSTAT));
++	}
+ }
+ 
+ static void
+@@ -265,11 +364,14 @@ uu_ep0_stall(void)
+ 	reg_wr(uu.ci, CI_ENDPTCTRL(0), v | EPCTRL_TXS | EPCTRL_RXS);
+ }
+ 
+-/* CDC-ECM USB descriptors (VID 0x1209 / PID 0x0001, identical to ios-sweet). */
++/* CDC-ECM USB descriptors (mode 2: VID 0x1209 / PID 0x0001). */
+ static const uint8_t uu_dev_desc[18] = {
+ 	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
+ 	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+ };
++static const uint8_t uu_qual_desc[10] = {
++	10, 6, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0,
++};
+ static const uint8_t uu_cfg_desc[80] = {
+ 	9, 2, 80, 0, 2, 1, 0, 0x80, 250,
+ 	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,
+@@ -287,6 +389,30 @@ static const char *const uu_strings[] = {
+ };
+ static const uint8_t uu_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
++/* Apple iPhone usbmux descriptors (mode 3: VID 0x05ac / PID 0x12a8, matching hakios.dwc3.c). */
++static const uint8_t uu_mux_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++	0xac, 0x05, 0xa8, 0x12, 0x06, 0x10, 1, 2, 3, 4,
++};
++#define UGG_MUX_CFG_BYTES(mpslo, mpshi, dtype, val) \
++	9, dtype, 41, 0, 2, val, 0, 0xc0, 250, \
++	9, 4, 0, 0, 0, 0xff, 0x00, 0x00, 0, \
++	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0, \
++	7, 5, 0x01, 0x02, mpslo, mpshi, 0, \
++	7, 5, 0x81, 0x02, mpslo, mpshi, 0
++static const uint8_t uu_mux_cfg_hs[4][41] = {
++	{ UGG_MUX_CFG_BYTES(0, 2, 2, 1) },
++	{ UGG_MUX_CFG_BYTES(0, 2, 2, 2) },
++	{ UGG_MUX_CFG_BYTES(0, 2, 2, 3) },
++	{ UGG_MUX_CFG_BYTES(0, 2, 2, 4) },
++};
++static const uint8_t uu_mux_cfg_other[4][41] = {
++	{ UGG_MUX_CFG_BYTES(64, 0, 7, 1) },
++	{ UGG_MUX_CFG_BYTES(64, 0, 7, 2) },
++	{ UGG_MUX_CFG_BYTES(64, 0, 7, 3) },
++	{ UGG_MUX_CFG_BYTES(64, 0, 7, 4) },
++};
++
+ static uint32_t
+ uu_string_desc(unsigned idx, uint8_t *out)
+ {
+@@ -294,10 +420,19 @@ uu_string_desc(unsigned idx, uint8_t *out)
+ 		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
+ 		return 4;
+ 	}
+-	if (idx >= sizeof(uu_strings) / sizeof(uu_strings[0]) || uu_strings[idx] == NULL) {
++	const char *s = NULL;
++	if (uu.mode == 3) {
++		if (idx == 1) s = "Apple Inc.";
++		else if (idx == 2) s = "iPhone";
++		else if (idx == 3) s = uu.mux_serial;
++	} else {
++		if (idx < sizeof(uu_strings) / sizeof(uu_strings[0])) {
++			s = uu_strings[idx];
++		}
++	}
++	if (s == NULL || *s == '\0') {
+ 		return 0;
+ 	}
+-	const char *s = uu_strings[idx];
+ 	uint32_t n = 2;
+ 	for (; *s && n < 252; s++) {
+ 		out[n++] = (uint8_t)*s;
+@@ -323,12 +458,15 @@ uu_notify_connected(void)
+ }
+ 
+ static void
+-uu_configure_endpoints(void)
++uu_configure_endpoints(uint8_t cfg)
+ {
+-	if (uu.configured) {
++	lck_mtx_lock(uu.lock);
++	if (uu.configured && uu.active_cfg == cfg) {
++		lck_mtx_unlock(uu.lock);
+ 		return;
+ 	}
+-	/* EP1 OUT & IN: 512-byte bulk, ZLT disabled */
++	uu.active_cfg = cfg;
++	/* EP1 OUT & IN: 512-byte bulk, ZLT=1 (mode 3 sends explicit ZLP on exact 512B multiples) */
+ 	struct ci_dqh *qh_rx = uu_dqh(1, false);
+ 	struct ci_dqh *qh_tx = uu_dqh(1, true);
+ 	struct ci_dqh *qh_int = uu_dqh(2, true);
+@@ -341,22 +479,30 @@ uu_configure_endpoints(void)
+ 	qh_tx->cap = (512u << 16) | (1u << 29);
+ 	qh_tx->next_dtd = DTD_TERMINATE;
+ 
+-	bzero(qh_int, sizeof(*qh_int));
+-	qh_int->cap = (16u << 16) | (1u << 29);
+-	qh_int->next_dtd = DTD_TERMINATE;
++	if (uu.mode == 2) {
++		bzero(qh_int, sizeof(*qh_int));
++		qh_int->cap = (16u << 16) | (1u << 29);
++		qh_int->next_dtd = DTD_TERMINATE;
++	}
+ 
+ 	uu_sync(UGG_DQH_OFF, 16u * sizeof(struct ci_dqh));
+ 
+ 	reg_wr(uu.ci, CI_ENDPTCTRL(1),
+ 	    EPCTRL_RXE | EPCTRL_RXR | EPCTRL_RXT_BULK |
+ 	    EPCTRL_TXE | EPCTRL_TXR | EPCTRL_TXT_BULK);
+-	reg_wr(uu.ci, CI_ENDPTCTRL(2),
+-	    EPCTRL_TXE | EPCTRL_TXR | EPCTRL_TXT_INTR);
++	if (uu.mode == 2) {
++		reg_wr(uu.ci, CI_ENDPTCTRL(2),
++		    EPCTRL_TXE | EPCTRL_TXR | EPCTRL_TXT_INTR);
++	}
+ 
+ 	uu.configured = true;
+ 	uu.tx_busy = false;
++	uu.tx_need_zlp = false;
++	lck_mtx_unlock(uu.lock);
+ 	uu_rx_arm();
+-	printf("UGG USB: ChipIdea ECM endpoints configured\n");
++	wakeup(&uu.wchan);
++	selwakeup(&uu.wsel);
++	printf("UGG USB: ChipIdea mode=%d endpoints configured (cfg=%u)\n", uu.mode, cfg);
+ }
+ 
+ static void
+@@ -365,7 +511,7 @@ uu_handle_setup(void)
+ 	struct ci_dqh *qh0 = uu_dqh(0, false);
+ 	uint32_t s0 = 0, s1 = 0;
+ 
+-	/* ChipIdea setup tripwire protocol (USBCMD.SUTW) */
++	/* ChipIdea setup tripwire protocol (USBCMD.SUTW) + wait for SETUPSTAT clear */
+ 	for (unsigned tries = 0; tries < 8; tries++) {
+ 		reg_wr(uu.ci, CI_ENDPTSETUPSTAT, 1u);
+ 		reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) | USBCMD_SUTW);
+@@ -377,13 +523,19 @@ uu_handle_setup(void)
+ 		}
+ 	}
+ 	reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) & ~USBCMD_SUTW);
++	for (unsigned i = 0; i < 1000u && (reg_rd(uu.ci, CI_ENDPTSETUPSTAT) & 1u); i++) {
++		__builtin_arm_yield();
++	}
+ 
+-	/* Flush any lingering EP0 transfers before responding */
++	/* Flush any lingering EP0 transfers before priming response */
+ 	reg_wr(uu.ci, CI_ENDPTFLUSH, EP_BIT_OUT(0) | EP_BIT_IN(0));
+-	for (unsigned i = 0; i < 1000 && (reg_rd(uu.ci, CI_ENDPTFLUSH) & (EP_BIT_OUT(0) | EP_BIT_IN(0))); i++) {
++	for (unsigned i = 0; i < 2000u && (reg_rd(uu.ci, CI_ENDPTFLUSH) & (EP_BIT_OUT(0) | EP_BIT_IN(0))); i++) {
+ 		__builtin_arm_yield();
+ 	}
+ 	reg_wr(uu.ci, CI_ENDPTCOMPLETE, EP_BIT_OUT(0) | EP_BIT_IN(0));
++	uu.ep0_expect_status_out = 0;
++	uu.ep0_expect_status_in = 0;
++	uu.ep0_need_in_zlp = 0;
+ 
+ 	uint8_t st[8];
+ 	memcpy(st, &s0, 4);
+@@ -408,22 +560,58 @@ uu_handle_setup(void)
+ 	if ((bmType & 0x60u) == 0x20u) {
+ 		/* CDC class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (wLength == 0);
++	} else if ((bmType & 0x60u) == 0x40u && uu.mode == 3) {
++		/* Apple vendor requests (e.g. 0x40/0x52 probe from usbmuxd/AMDS) */
++		if (dir_in && wLength > 0) {
++			if (bReq == 0x52u) {
++				data[0] = 0x00;
++				n = 1;
++			} else {
++				ok = false;
++			}
++		}
+ 	} else if ((bmType & 0x60u) != 0) {
+ 		ok = false;
+ 	} else if (bReq == 6u) {        /* GET_DESCRIPTOR */
+-		switch (wValue >> 8) {
++		uint8_t dtype = (uint8_t)(wValue >> 8);
++		uint8_t didx = (uint8_t)(wValue & 0xffu);
++		switch (dtype) {
+ 		case 1:
+-			memcpy(data, uu_dev_desc, sizeof(uu_dev_desc));
+-			n = sizeof(uu_dev_desc);
++			if (uu.mode == 3) {
++				memcpy(data, uu_mux_dev_desc, sizeof(uu_mux_dev_desc));
++				n = sizeof(uu_mux_dev_desc);
++			} else {
++				memcpy(data, uu_dev_desc, sizeof(uu_dev_desc));
++				n = sizeof(uu_dev_desc);
++			}
+ 			break;
+ 		case 2:
+-			memcpy(data, uu_cfg_desc, sizeof(uu_cfg_desc));
+-			n = sizeof(uu_cfg_desc);
++			if (uu.mode == 3) {
++				unsigned idx = didx < 4u ? didx : 0u;
++				memcpy(data, uu_mux_cfg_hs[idx], sizeof(uu_mux_cfg_hs[idx]));
++				n = sizeof(uu_mux_cfg_hs[idx]);
++			} else {
++				memcpy(data, uu_cfg_desc, sizeof(uu_cfg_desc));
++				n = sizeof(uu_cfg_desc);
++			}
+ 			break;
+ 		case 3:
+-			n = uu_string_desc(wValue & 0xffu, data);
++			n = uu_string_desc(didx, data);
+ 			ok = (n != 0);
+ 			break;
++		case 6:
++			memcpy(data, uu_qual_desc, sizeof(uu_qual_desc));
++			n = sizeof(uu_qual_desc);
++			break;
++		case 7:
++			if (uu.mode == 3) {
++				unsigned idx = didx < 4u ? didx : 0u;
++				memcpy(data, uu_mux_cfg_other[idx], sizeof(uu_mux_cfg_other[idx]));
++				n = sizeof(uu_mux_cfg_other[idx]);
++			} else {
++				ok = false;
++			}
++			break;
+ 		default:
+ 			ok = false;
+ 			break;
+@@ -433,28 +621,60 @@ uu_handle_setup(void)
+ 		reg_wr(uu.ci, CI_DEVICEADDR, (((uint32_t)(wValue & 0x7fu)) << 25) | (1u << 24));
+ 		printf("UGG USB: address %u\n", wValue & 0x7fu);
+ 	} else if (bReq == 9u) {        /* SET_CONFIGURATION */
+-		if (wValue == 1u) {
+-			uu_configure_endpoints();
++		if (uu.mode == 3) {
++			if (wValue >= 1u && wValue <= 4u) {
++				uu_configure_endpoints((uint8_t)wValue);
++			} else if (wValue == 0u) {
++				lck_mtx_lock(uu.lock);
++				uu.configured = false;
++				uu.active_cfg = 0;
++				lck_mtx_unlock(uu.lock);
++			} else {
++				ok = false;
++			}
++		} else {
++			if (wValue == 1u) {
++				uu_configure_endpoints(1u);
++			}
+ 		}
+ 		printf("UGG USB: configured (%u)\n", wValue);
+ 	} else if (bReq == 8u) {        /* GET_CONFIGURATION */
+-		data[0] = uu.configured ? 1u : 0u;
++		data[0] = uu.configured ? uu.active_cfg : 0u;
+ 		n = 1;
+ 	} else if (bReq == 0u) {        /* GET_STATUS */
+-		data[0] = 0; data[1] = 0;
++		data[0] = (uu.mode == 3 && (bmType & 0x1fu) == 0u) ? 1u : 0u; /* self-powered in iPhone mode */
++		data[1] = 0;
+ 		n = 2;
+ 	} else if (bReq == 11u) {       /* SET_INTERFACE */
+-		if (wIndex == 1u) {
++		if (uu.mode == 2 && wIndex == 1u) {
+ 			uu.data_alt = (uint8_t)wValue;
+ 			if (wValue == 1u && uu.configured) {
+ 				uu_notify_connected();
+ 			}
++		} else if (uu.mode == 3 && wIndex <= 1u && wValue == 0u) {
++			/* accepted */
++		} else if (uu.mode == 3) {
++			ok = false;
+ 		}
+ 	} else if (bReq == 10u) {       /* GET_INTERFACE */
+-		data[0] = (wIndex == 1u) ? uu.data_alt : 0u;
++		data[0] = (uu.mode == 2 && wIndex == 1u) ? uu.data_alt : 0u;
+ 		n = 1;
+-	} else if (bReq == 1u || bReq == 3u) {
+-		/* CLEAR/SET_FEATURE */
++	} else if (bReq == 1u) {        /* CLEAR_FEATURE */
++		if ((bmType & 0x1fu) == 2u && wValue == 0u) {
++			/* ENDPOINT_HALT: clear stall & reset toggle on EP1 */
++			unsigned ep = (unsigned)(wIndex & 0x0fu);
++			if (ep == 1u) {
++				uint32_t c = reg_rd(uu.ci, CI_ENDPTCTRL(1));
++				if (wIndex & 0x80u) {
++					c = (c & ~EPCTRL_TXS) | EPCTRL_TXR;
++				} else {
++					c = (c & ~EPCTRL_RXS) | EPCTRL_RXR;
++				}
++				reg_wr(uu.ci, CI_ENDPTCTRL(1), c);
++			}
++		}
++	} else if (bReq == 3u) {        /* SET_FEATURE */
++		/* accepted */
+ 	} else {
+ 		ok = false;
+ 	}
+@@ -473,13 +693,12 @@ uu_handle_setup(void)
+ 		if (n > wLength) {
+ 			n = wLength;
+ 		}
+-		uu.ep0_expect_status_out = 1;
+-		uu.ep0_expect_status_in = 0;
++		/* Prime IN data first; status OUT ZLP is primed on IN completion! */
++		uu.ep0_need_in_zlp = (n > 0u && n < wLength && (n % 64u) == 0u) ? 1u : 0u;
++		uu.ep0_expect_status_out = 1u;
++		uu.ep0_expect_status_in = 0u;
+ 		uu_prime(0, true, UGG_DTD_EP0_IN, UGG_BUF_EP0, n);
+-		/* Also prime OUT ZLP for status stage */
+-		uu_prime(0, false, UGG_DTD_EP0_OUT, UGG_BUF_EP0, 0);
+ 	} else {
+-		/* Host-to-device data not expected for our supported requests */
+ 		uu_ep0_stall();
+ 	}
+ }
+@@ -487,23 +706,43 @@ uu_handle_setup(void)
+ static void
+ uu_rx_arm(void)
+ {
++	uint32_t xfer = (uu.mode == 3) ? UGG_MUX_PKT_MAX : UGG_FRAME_MAX;
++	uu.rx_gen = uu.generation;
+ 	uu.rx_armed = true;
+-	uu_prime(1, false, UGG_DTD_EP1_OUT, UGG_BUF_RX, UGG_FRAME_MAX);
++	uu_prime(1, false, UGG_DTD_EP1_OUT, UGG_BUF_RX, xfer);
+ }
+ 
+ static void
+ uu_rx_done(void)
+ {
++	uint32_t xfer = (uu.mode == 3) ? UGG_MUX_PKT_MAX : UGG_FRAME_MAX;
+ 	struct ci_dtd *td = (struct ci_dtd *)(uu.dma + UGG_DTD_EP1_OUT);
+ 	uu_sync(UGG_DTD_EP1_OUT, sizeof(*td));
+ 	uint32_t rem = (td->token >> 16) & 0x7fffu;
+ 	uint32_t status = td->token & 0xffu;
+ 	uu.rx_armed = false;
+ 
+-	if ((status & DTD_STATUS_ERR_MASK) == 0 && rem <= UGG_FRAME_MAX) {
+-		uint32_t len = UGG_FRAME_MAX - rem;
+-		uu_sync(UGG_BUF_RX, (len + 63u) & ~63u);
+-		if (uu.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
++	if ((status & DTD_STATUS_ERR_MASK) == 0 && rem <= xfer) {
++		uint32_t len = xfer - rem;
++		if (len > 0) {
++			uu_sync(UGG_BUF_RX, (len + 63u) & ~63u);
++		}
++		if (uu.mode == 3) {
++			if (len > 0 && uu.rx_gen == uu.generation) {
++				lck_mtx_lock(uu.lock);
++				uint32_t used = uu.rx_head - uu.rx_tail;
++				if (used + len <= UGG_RX_RING) {
++					const uint8_t *src = (const uint8_t *)(uu.dma + UGG_BUF_RX);
++					for (uint32_t i = 0; i < len; i++) {
++						uu_rx_ring[uu.rx_head++ % UGG_RX_RING] = src[i];
++					}
++					uu.rx_frames++;
++					wakeup(uu_rx_ring);
++					selwakeup(&uu.rsel);
++				}
++				lck_mtx_unlock(uu.lock);
++			}
++		} else if (uu.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 			mbuf_t m = NULL;
+ 			if (mbuf_allocpacket(MBUF_DONTWAIT, len, NULL, &m) == 0 &&
+ 			    mbuf_copyback(m, 0, len, (const void *)(uu.dma + UGG_BUF_RX), MBUF_DONTWAIT) == 0) {
+@@ -524,13 +763,25 @@ uu_rx_done(void)
+ 		}
+ 	}
+ 	if (uu.configured) {
+-		uu_rx_arm();
++		if (uu.mode == 3) {
++			lck_mtx_lock(uu.lock);
++			uint32_t room = UGG_RX_RING - (uu.rx_head - uu.rx_tail);
++			lck_mtx_unlock(uu.lock);
++			if (room >= UGG_MUX_PKT_MAX) {
++				uu_rx_arm();
++			}
++		} else {
++			uu_rx_arm();
++		}
+ 	}
+ }
+ 
+ static void
+ uu_tx_kick_locked(void)
+ {
++	if (uu.mode != 2) {
++		return;
++	}
+ 	while (!uu.tx_busy && uu.txq_count > 0 && uu.configured) {
+ 		mbuf_t m = uu.txq[uu.txq_head];
+ 		uu.txq_head = (uu.txq_head + 1u) % UGG_TXQ;
+@@ -595,11 +846,6 @@ static void
+ uu_if_create(void)
+ {
+ 	struct ifnet_init_eparams init;
+-	static lck_grp_t *grp;
+-
+-	grp = lck_grp_alloc_init("ugg_usb", LCK_GRP_ATTR_NULL);
+-	uu.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
+-
+ 	bzero(&init, sizeof(init));
+ 	init.ver = IFNET_INIT_CURRENT_VERSION;
+ 	init.len = sizeof(init);
+@@ -637,7 +883,6 @@ uu_if_create(void)
+ 		return;
+ 	}
+ 	ifnet_set_lladdr(uu.ifp, uu_phone_mac, ETHER_ADDR_LEN);
+-
+ 	ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+ }
+ 
+@@ -690,7 +935,7 @@ uu_if_try_ipv4(void)
+ static bool
+ uu_ulpi_wait(uint32_t mask)
+ {
+-	for (unsigned i = 0; i < 2000; i++) {
++	for (unsigned i = 0; i < 4000; i++) {
+ 		if ((reg_rd(uu.ci, CI_ULPI_VIEWPORT) & mask) == 0) {
+ 			return true;
+ 		}
+@@ -731,18 +976,32 @@ uu_handle_bus_reset(void)
+ 	reg_wr(uu.ci, CI_DEVICEADDR, 0);
+ 	reg_wr(uu.ci, CI_ENDPTSETUPSTAT, reg_rd(uu.ci, CI_ENDPTSETUPSTAT));
+ 	reg_wr(uu.ci, CI_ENDPTCOMPLETE, reg_rd(uu.ci, CI_ENDPTCOMPLETE));
+-	while (reg_rd(uu.ci, CI_ENDPTPRIME)) {
++	for (unsigned i = 0; i < 10000u && reg_rd(uu.ci, CI_ENDPTPRIME); i++) {
+ 		__builtin_arm_yield();
+ 	}
+ 	reg_wr(uu.ci, CI_ENDPTFLUSH, 0xffffffffu);
+-	for (unsigned i = 0; i < 10000 && reg_rd(uu.ci, CI_ENDPTFLUSH); i++) {
++	for (unsigned i = 0; i < 10000u && reg_rd(uu.ci, CI_ENDPTFLUSH); i++) {
+ 		__builtin_arm_yield();
+ 	}
+ 	lck_mtx_lock(uu.lock);
+ 	uu.configured = false;
++	uu.active_cfg = 0;
+ 	uu.tx_busy = false;
++	uu.tx_need_zlp = false;
+ 	uu.rx_armed = false;
++	uu.ep0_expect_status_out = 0;
++	uu.ep0_expect_status_in = 0;
++	uu.ep0_need_in_zlp = 0;
++	uu.generation++;
++	uu.rx_head = uu.rx_tail = 0;
+ 	lck_mtx_unlock(uu.lock);
++	if (uu.mode == 3) {
++		wakeup(uu_rx_ring);
++		wakeup(&uu.wchan);
++		selwakeup(&uu.rsel);
++		selwakeup(&uu.wsel);
++		hakios_usbmux_host(false);
++	}
+ 	/* Wait for host port reset (PORTSC.PR bit 8) to finish before clearing URI */
+ 	for (unsigned i = 0; i < 60 && (reg_rd(uu.ci, CI_PORTSC) & (1u << 8)); i++) {
+ 		uu_sleep_ms(1);
+@@ -750,16 +1009,235 @@ uu_handle_bus_reset(void)
+ 	reg_wr(uu.ci, CI_USBSTS, USBSTS_URI | USBSTS_PCI | USBSTS_SLI);
+ 	uu.resets++;
+ 	if (uu.resets <= 16) {
+-		printf("UGG USB: bus reset #%llu done (PORTSC 0x%08x)\n",
+-		    uu.resets, reg_rd(uu.ci, CI_PORTSC));
++		printf("UGG USB: bus reset #%llu gen=%u done (PORTSC 0x%08x)\n",
++		    uu.resets, uu.generation, reg_rd(uu.ci, CI_PORTSC));
++	}
++}
++
++/* Character device interface for /dev/ugg-usb (mode 3) */
++static int
++uu_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (uu.mode != 3) {
++		return ENXIO;
++	}
++	uu.dev_open = true;
++	return 0;
++}
++
++static int
++uu_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	uu.dev_open = false;
++	if (uu.mode == 3 && __atomic_load_n(&uu.mux_pid, __ATOMIC_ACQUIRE) >= 0) {
++		hakios_usbmux_host(false);
++		__atomic_store_n(&uu.mux_pid, -1, __ATOMIC_RELEASE);
+ 	}
++	return 0;
+ }
+ 
++static int
++uu_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	int error = 0;
++	lck_mtx_lock(uu.lock);
++	while (uu.rx_head == uu.rx_tail) {
++		if (ioflag & IO_NDELAY) {
++			lck_mtx_unlock(uu.lock);
++			return EWOULDBLOCK;
++		}
++		error = msleep(uu_rx_ring, uu.lock, PZERO | PCATCH, "ugg-usb", NULL);
++		if (error) {
++			lck_mtx_unlock(uu.lock);
++			return error;
++		}
++	}
++	while (uu.rx_head != uu.rx_tail && uio_resid(uio) > 0 && error == 0) {
++		uint8_t buf[256];
++		uint32_t n = 0;
++		while (n < sizeof(buf) && uu.rx_tail != uu.rx_head && (user_ssize_t)n < uio_resid(uio)) {
++			buf[n++] = uu_rx_ring[uu.rx_tail++ % UGG_RX_RING];
++		}
++		lck_mtx_unlock(uu.lock);
++		error = uiomove((caddr_t)buf, (int)n, uio);
++		lck_mtx_lock(uu.lock);
++	}
++	lck_mtx_unlock(uu.lock);
++	return error;
++}
++
++static int
++uu_dev_write(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	user_ssize_t n = uio_resid(uio);
++	if (n <= 0 || n > (user_ssize_t)UGG_MUX_PKT_MAX) {
++		return EMSGSIZE;
++	}
++	lck_mtx_lock(uu.write_lock);
++	lck_mtx_lock(uu.lock);
++	uint32_t session = uu.generation;
++	lck_mtx_unlock(uu.lock);
++
++	int error = uiomove((caddr_t)uu_tx_stage, (int)n, uio);
++	while (error == 0) {
++		lck_mtx_lock(uu.lock);
++		if (!uu.hw_ready) {
++			lck_mtx_unlock(uu.lock);
++			error = EIO;
++			break;
++		}
++		if (uu.generation != session) {
++			lck_mtx_unlock(uu.lock);
++			error = ENETRESET;
++			break;
++		}
++		if (uu.configured && !uu.tx_busy) {
++			memcpy((void *)(uu.dma + UGG_BUF_TX), uu_tx_stage, (size_t)n);
++			uu.tx_busy = true;
++			uu.tx_need_zlp = ((size_t)n % 512u) == 0u;
++			uu.tx_frames++;
++			uu_prime(1, true, UGG_DTD_EP1_IN, UGG_BUF_TX, (uint32_t)n);
++			lck_mtx_unlock(uu.lock);
++			break;
++		}
++		lck_mtx_unlock(uu.lock);
++		if (ioflag & IO_NDELAY) {
++			error = EWOULDBLOCK;
++			break;
++		}
++		error = tsleep(&uu.wchan, PZERO | PCATCH, "ugg-usb-w", 1);
++		if (error == EWOULDBLOCK) {
++			error = 0;
++		}
++	}
++	lck_mtx_unlock(uu.write_lock);
++	return error;
++}
++
++static int
++uu_dev_select(__unused dev_t dev, int which, void *wql, struct proc *p)
++{
++	int ready = 0;
++	lck_mtx_lock(uu.lock);
++	if (which == FREAD) {
++		ready = (uu.rx_head != uu.rx_tail);
++		if (!ready) {
++			selrecord(p, &uu.rsel, wql);
++		}
++	} else if (which == FWRITE) {
++		ready = (uu.configured && !uu.tx_busy);
++		if (!ready) {
++			selrecord(p, &uu.wsel, wql);
++		}
++	}
++	lck_mtx_unlock(uu.lock);
++	return ready;
++}
++
++static int
++uu_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case FIONBIO:
++	case FIOASYNC:
++		return 0;
++	case FIONREAD:
++		lck_mtx_lock(uu.lock);
++		*(int *)data = (int)(uu.rx_head - uu.rx_tail);
++		lck_mtx_unlock(uu.lock);
++		return 0;
++	case HAKIOS_USB_GENERATION:
++		lck_mtx_lock(uu.lock);
++		*(uint32_t *)(void *)data = uu.generation;
++		lck_mtx_unlock(uu.lock);
++		return 0;
++	case HAKIOS_USB_HOST: {
++		int here = *(const int *)(const void *)data != 0;
++		if (uu.mode != 3 || __atomic_load_n(&uu.mux_pid, __ATOMIC_ACQUIRE) != proc_selfpid()) {
++			return uu.mode != 3 ? ENOTSUP : EPERM;
++		}
++		hakios_usbmux_host(here != 0);
++		return 0;
++	}
++	case HAKIOS_USB_NOTE: {
++		static unsigned notes;
++		const struct ugg_usb_note *note = (const struct ugg_usb_note *)(const void *)data;
++		if (uu.mode != 3 || __atomic_load_n(&uu.mux_pid, __ATOMIC_ACQUIRE) != proc_selfpid()) {
++			return uu.mode != 3 ? ENOTSUP : EPERM;
++		}
++		if (notes++ < 1000u) {
++			printf("usbmux: %.*s\n", (int)strnlen(note->text, sizeof(note->text)), note->text);
++		}
++		return 0;
++	}
++	case HAKIOS_USB_REATTACH: {
++		if (!uu.usb_amds || __atomic_load_n(&uu.mux_pid, __ATOMIC_ACQUIRE) != proc_selfpid()) {
++			return !uu.usb_amds ? ENOTSUP : EPERM;
++		}
++		lck_mtx_lock(uu.lock);
++		bool ok = uu.hw_ready && uu.amds_reconnects < UGG_AMDS_RECONNECT_LIMIT;
++		if (ok) {
++			uu.reattach_req = true;
++		}
++		lck_mtx_unlock(uu.lock);
++		return ok ? 0 : EBUSY;
++	}
++	case HAKIOS_USB_IPHONE: {
++		const struct ugg_usb_iphone *ask = (const struct ugg_usb_iphone *)(const void *)data;
++		size_t len = strnlen(ask->serial, sizeof(ask->serial));
++		if (uu.mode != 3) {
++			return ENOTSUP;
++		}
++		if (uu.mux_asked && len > 0 && len < sizeof(ask->serial) &&
++		    strcmp(ask->serial, uu.mux_serial) == 0) {
++			__atomic_store_n(&uu.mux_pid, proc_selfpid(), __ATOMIC_RELEASE);
++			return EALREADY;
++		}
++		if (len != 40u || uu.mux_asked) {
++			return EINVAL;
++		}
++		for (size_t i = 0; i < len; i++) {
++			char c = ask->serial[i];
++			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
++				return EINVAL;
++			}
++		}
++		strlcpy(uu.mux_serial, ask->serial, sizeof(uu.mux_serial));
++		__atomic_store_n(&uu.mux_pid, proc_selfpid(), __ATOMIC_RELEASE);
++		uu.mux_asked = true;
++		wakeup((void *)&uu.mux_asked);
++		printf("UGG USB: registered ugg-usbmux pid=%d for 05ac:12a8\n", proc_selfpid());
++		return 0;
++	}
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw uu_cdevsw = {
++	.d_open = uu_dev_open, .d_close = uu_dev_close,
++	.d_read = uu_dev_read, .d_write = uu_dev_write,
++	.d_ioctl = uu_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
++	.d_select = uu_dev_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_type = 0,
++};
++
+ static void
+ uu_poll_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint32_t ticks = 0;
+ 	for (;;) {
++		if (uu.mode == 3 && uu.reattach_req) {
++			lck_mtx_lock(uu.lock);
++			uu.reattach_req = false;
++			uu.amds_reconnects++;
++			lck_mtx_unlock(uu.lock);
++			printf("UGG USB: AMDS soft reattach #%u\n", uu.amds_reconnects);
++			reg_wr(uu.ci, CI_USBCMD, 0);
++			uu_sleep_ms(150);
++			uu_handle_bus_reset();
++			reg_wr(uu.ci, CI_USBCMD, USBCMD_RS | USBCMD_SESS_VLD_CTRL);
++		}
+ 		uint32_t sts = reg_rd(uu.ci, CI_USBSTS);
+ 		if (sts & USBSTS_URI) {
+ 			reg_wr(uu.ci, CI_USBSTS, USBSTS_URI | USBSTS_SLI);
+@@ -774,23 +1252,56 @@ uu_poll_thread(void *arg __unused, wait_result_t wr __unused)
+ 		uint32_t comp = reg_rd(uu.ci, CI_ENDPTCOMPLETE);
+ 		if (comp) {
+ 			reg_wr(uu.ci, CI_ENDPTCOMPLETE, comp);
++			if (comp & EP_BIT_IN(0)) {
++				if (uu.ep0_need_in_zlp) {
++					uu.ep0_need_in_zlp = 0;
++					uu_prime(0, true, UGG_DTD_EP0_IN, UGG_BUF_EP0, 0);
++				} else if (uu.ep0_expect_status_out) {
++					uu.ep0_expect_status_out = 0;
++					uu_prime(0, false, UGG_DTD_EP0_OUT, UGG_BUF_EP0, 0);
++				} else {
++					uu.ep0_expect_status_in = 0;
++				}
++			}
++			if (comp & EP_BIT_OUT(0)) {
++				uu.ep0_expect_status_out = 0;
++			}
+ 			if (comp & EP_BIT_OUT(1)) {
+ 				uu_rx_done();
+ 			}
+ 			if (comp & EP_BIT_IN(1)) {
+ 				lck_mtx_lock(uu.lock);
+-				uu.tx_busy = false;
+-				uu_tx_kick_locked();
++				if (uu.mode == 3 && uu.tx_need_zlp) {
++					uu.tx_need_zlp = false;
++					uu_prime(1, true, UGG_DTD_EP1_IN, UGG_BUF_TX, 0);
++				} else {
++					uu.tx_busy = false;
++					if (uu.mode == 2) {
++						uu_tx_kick_locked();
++					} else {
++						wakeup(&uu.wchan);
++						selwakeup(&uu.wsel);
++					}
++				}
+ 				lck_mtx_unlock(uu.lock);
+ 			}
+ 		}
++		if (uu.mode == 3 && uu.configured && !uu.rx_armed) {
++			lck_mtx_lock(uu.lock);
++			uint32_t room = UGG_RX_RING - (uu.rx_head - uu.rx_tail);
++			lck_mtx_unlock(uu.lock);
++			if (room >= UGG_MUX_PKT_MAX) {
++				uu_rx_arm();
++			}
++		}
+ 		++ticks;
+-		if (!uu.ip_configured && (ticks % 1000u) == 0 && ticks <= 30000u) {
++		if (uu.mode == 2 && !uu.ip_configured && (ticks % 1000u) == 0 && ticks <= 30000u) {
+ 			(void)uu_if_try_ipv4();
+ 		}
+ 		if ((ticks % 30000u) == 0) {
+-			printf("UGG USB: ue0 rx %llu tx %llu setups %llu resets %llu PORTSC 0x%08x OTGSC 0x%08x USBCMD 0x%08x\n",
+-			    uu.rx_frames, uu.tx_frames, uu.setups, uu.resets,
++			printf("UGG USB: mode=%d cfg=%u gen=%u rx=%llu tx=%llu setups=%llu resets=%llu pmiss=%llu PORTSC=0x%08x OTGSC=0x%08x USBCMD=0x%08x\n",
++			    uu.mode, uu.active_cfg, uu.generation,
++			    uu.rx_frames, uu.tx_frames, uu.setups, uu.resets, uu.prime_misses,
+ 			    reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_OTGSC), reg_rd(uu.ci, CI_USBCMD));
+ 		}
+ 		uu_sleep_ms(1);
+@@ -800,6 +1311,13 @@ uu_poll_thread(void *arg __unused, wait_result_t wr __unused)
+ static void
+ uu_worker_init(void *arg __unused, wait_result_t wr __unused)
+ {
++	if (uu.mode == 3) {
++		while (!uu.mux_asked) {
++			(void)tsleep((void *)&uu.mux_asked, PZERO, "ugg-usb-mux", 100);
++		}
++		(void)hakios_usbmux_publish();
++	}
++
+ 	uu.gcc = ml_io_map(UGG_GCC_USB_PA, UGG_GCC_USB_SIZE);
+ 	if (uu.gcc == 0) {
+ 		printf("UGG USB: GCC map failed\n");
+@@ -819,7 +1337,6 @@ uu_worker_init(void *arg __unused, wait_result_t wr __unused)
+ 			printf("UGG USB: mode=1 clocks gated; skipping ChipIdea MMIO\n");
+ 			return;
+ 		}
+-		/* Enable branch clocks if LK gated them before jumping */
+ 		reg_wr(uu.gcc, GCC_USB_HS_AHB_CBCR, ahb_cbcr | GCC_CBCR_CLK_ENABLE);
+ 		reg_wr(uu.gcc, GCC_USB_HS_SYSTEM_CBCR, sys_cbcr | GCC_CBCR_CLK_ENABLE);
+ 		uu_sleep_ms(2);
+@@ -849,7 +1366,9 @@ uu_worker_init(void *arg __unused, wait_result_t wr __unused)
+ 		return;
+ 	}
+ 
+-	if (kmem_alloc_contig(kernel_map, &uu.dma, UGG_DMA_SIZE, 0x7ffu, 0, 0,
++	/* Strictly constrain DMA physical address < 4 GiB for 32-bit ChipIdea descriptors */
++	if (kmem_alloc_contig(kernel_map, &uu.dma, UGG_DMA_SIZE, 0x7ffu,
++	    (ppnum_t)atop_64(0xfffff000ULL), 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("UGG USB: DMA allocation failed\n");
+ 		return;
+@@ -862,7 +1381,9 @@ uu_worker_init(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ 	printf("UGG USB: DMA pa=0x%llx (size 0x%x)\n", (unsigned long long)uu.dma_pa, UGG_DMA_SIZE);
+ 
+-	uu_if_create();
++	if (uu.mode == 2) {
++		uu_if_create();
++	}
+ 
+ 	/* Stop, soft-reset controller (leaves HS PHY / ULPI intact), enter Device mode */
+ 	reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) & ~USBCMD_RS);
+@@ -889,24 +1410,34 @@ uu_worker_init(void *arg __unused, wait_result_t wr __unused)
+ 	qh0_in->next_dtd = DTD_TERMINATE;
+ 	uu_sync(UGG_DQH_OFF, 16u * sizeof(struct ci_dqh));
+ 
+-	/* Qualcomm MSM8940 ChipIdea: enable software VBUS/Session-Valid override
+-	 * (LK/fastboot clears these on disconnect before booting kernel). */
++	/*
++	 * Qualcomm MSM8940 28nm HS PHY (from ugg-pristine.dtb):
++	 *   - qcom,hsusb-otg-phy-init-seq = <0x38 0x81> -> ULPI[0x81] = 0x38
++	 *   - qcom,dp-manual-pullup -> ULPI_MISC_A_SET(0x97) = VBUSVLDEXT|VBUSVLDEXTSEL (0x03)
++	 *   - Clear host DP/DM pulldowns in ULPI_OTG_CTRL(0x0a)
++	 *   - Enable GENCONFIG_2.SESS_VLD_CTRL_EN + USBCMD.SESS_VLD_CTRL
++	 */
+ 	reg_wr(uu.ci, CI_GENCONFIG_2, reg_rd(uu.ci, CI_GENCONFIG_2) | GEN2_SESS_VLD_CTRL_EN);
+-	uint8_t ulpi_fc = 0, ulpi_otg = 0;
+-	bool ulpi_ok = uu_ulpi_rd(0x04u, &ulpi_fc);
++	uint8_t ulpi_fc = 0, ulpi_otg = 0, ulpi_misc = 0, ulpi_81 = 0;
++	bool ulpi_ok = uu_ulpi_rd(ULPI_FUNC_CTRL, &ulpi_fc);
+ 	if (ulpi_ok) {
+-		(void)uu_ulpi_rd(0x0au, &ulpi_otg);
+-		/* Clear host DP/DM pulldowns only; let ChipIdea HW drive ULPI FUNC_CTRL chirp/HS */
++		(void)uu_ulpi_wr(ULPI_HS_TX_TUNE, 0x38u);
++		(void)uu_ulpi_rd(ULPI_OTG_CTRL, &ulpi_otg);
+ 		if (ulpi_otg & 0x06u) {
+-			(void)uu_ulpi_wr(0x0au, (uint8_t)(ulpi_otg & ~0x06u));
++			(void)uu_ulpi_wr(ULPI_OTG_CTRL, (uint8_t)(ulpi_otg & ~0x06u));
+ 		}
++		(void)uu_ulpi_wr(ULPI_MISC_A_SET, ULPI_MISC_A_VBUSVLD);
++		(void)uu_ulpi_rd(ULPI_MISC_A, &ulpi_misc);
++		(void)uu_ulpi_rd(ULPI_HS_TX_TUNE, &ulpi_81);
+ 	}
+ 	reg_wr(uu.ci, CI_ENDPTLISTADDR, (uint32_t)uu.dma_pa);
+ 	reg_wr(uu.ci, CI_USBCMD, USBCMD_RS | USBCMD_SESS_VLD_CTRL);
+-	printf("UGG USB: ChipIdea device running (USBMODE=0x%08x PORTSC=0x%08x USBCMD=0x%08x GEN2=0x%08x OTGSC=0x%08x ULPI=%u fc=0x%02x otg=0x%02x)\n",
+-	    reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBCMD),
++	uu.hw_ready = true;
++	printf("UGG USB: ChipIdea mode=%d running (USBMODE=0x%08x PORTSC=0x%08x USBCMD=0x%08x GEN2=0x%08x OTGSC=0x%08x ULPI=%u fc=0x%02x otg=0x%02x misc=0x%02x r81=0x%02x)\n",
++	    uu.mode, reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBCMD),
+ 	    reg_rd(uu.ci, CI_GENCONFIG_2), reg_rd(uu.ci, CI_OTGSC),
+-	    ulpi_ok ? 1u : 0u, (unsigned)ulpi_fc, (unsigned)ulpi_otg);
++	    ulpi_ok ? 1u : 0u, (unsigned)ulpi_fc, (unsigned)ulpi_otg,
++	    (unsigned)ulpi_misc, (unsigned)ulpi_81);
+ 
+ 	uu_poll_thread(NULL, 0);
+ }
+@@ -920,10 +1451,33 @@ ugg_usb_start(void)
+ 	uu.started = true;
+ 	int mode = 0;
+ 	(void)PE_parse_boot_argn("uggusb", &mode, sizeof(mode));
+-	if (mode != 1 && mode != 2) {
++	if (mode != 1 && mode != 2 && mode != 3) {
+ 		return;
+ 	}
+ 	uu.mode = mode;
++	uu.mux_pid = -1;
++	static lck_grp_t *grp;
++	grp = lck_grp_alloc_init("ugg_usb", LCK_GRP_ATTR_NULL);
++	uu.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	uu.write_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	if (uu.lock == NULL || uu.write_lock == NULL) {
++		printf("UGG USB: lock alloc failed\n");
++		return;
++	}
++	if (mode == 3) {
++		char gadget[16] = "";
++		if (PE_parse_boot_arg_str("usb_gadget", gadget, sizeof(gadget)) && strcmp(gadget, "3") == 0) {
++			uu.usb_amds = true;
++		}
++		int major = cdevsw_add(-1, &uu_cdevsw);
++		if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "ugg-usb") != NULL) {
++			uu.dev_node_ok = true;
++			printf("UGG USB: /dev/ugg-usb created (mode=3 amds=%u)\n", uu.usb_amds ? 1u : 0u);
++		} else {
++			printf("UGG USB: /dev/ugg-usb creation failed\n");
++			return;
++		}
++	}
+ 	thread_t th = THREAD_NULL;
+ 	if (kernel_thread_start(uu_worker_init, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0c6a1a0..1ee95f7 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -47,7 +47,8 @@ private:
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid,
+ 	    unsigned designMah = 5020u, unsigned maxMah = 5020u, unsigned curMah = 0u,
+ 	    bool hasCurMah = false, unsigned tempCentiC = 2500u,
+-	    bool socEstimated = true, bool tempEstimated = true);
++	    bool socEstimated = true, bool tempEstimated = true,
++	    unsigned adapterVbus = 0u);
+ 	void poll(void);
+ 	bool pollTopaz(void);
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+@@ -125,7 +126,8 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid,
+     unsigned designMah, unsigned maxMah, unsigned curMah, bool hasCurMah,
+-    unsigned tempCentiC, bool socEstimated, bool tempEstimated)
++    unsigned tempCentiC, bool socEstimated, bool tempEstimated,
++    unsigned adapterVbus)
+ {
+ 	/* Use consistent mAh units. powerd computes C*100/M. */
+ 	if (maxMah == 0) {
+@@ -161,6 +163,30 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
++	/* Publish USB/AC AdapterDetails for iOS powerd/Settings. */
++	const OSSymbol *adSym = OSSymbol::withCString("AdapterDetails");
++	if (adSym != NULL) {
++		OSDictionary *ad = OSDictionary::withCapacity(external ? 6 : 1);
++		if (ad != NULL) {
++			if (external) {
++				/* BQ25601 REG08 VBUS_STAT: 1=USB SDP, 2=Adapter DCP, 3=OTG/CDP */
++				UInt32 curMa = (adapterVbus == 2u) ? 2400u : ((adapterVbus == 3u) ? 1500u : 500u);
++				UInt32 watts = (adapterVbus == 2u) ? 12u : ((adapterVbus == 3u) ? 7u : 2u);
++				UInt32 fam = (adapterVbus == 2u) ? 0xe0004008u : 0xe000400au;
++				OSNumber *n;
++				n = OSNumber::withNumber(watts, 32); if (n) { ad->setObject("Watts", n); n->release(); }
++				n = OSNumber::withNumber(curMa, 32); if (n) { ad->setObject("Current", n); n->release(); }
++				n = OSNumber::withNumber(5000u, 32); if (n) { ad->setObject("Voltage", n); n->release(); }
++				n = OSNumber::withNumber(fam, 32); if (n) { ad->setObject("FamilyCode", n); n->release(); }
++				n = OSNumber::withNumber(adapterVbus, 32); if (n) { ad->setObject("AdapterID", n); n->release(); }
++				ad->setObject("IsWireless", kOSBooleanFalse);
++			}
++			setPSProperty(adSym, ad);
++			ad->release();
++		}
++		adSym->release();
++	}
++
+ 	/* IOPMCopyBatteryInfo's per-source compatibility dictionary. */
+ 	OSDictionary *legacy = OSDictionary::withCapacity(7);
+ 	if (legacy) {
+@@ -355,7 +381,7 @@ SweetBattery::pollUgg(void)
+ 	unsigned pubPct = done ? 100u : percent;
+ 	unsigned pubCur = done ? fullMah : remMah;
+ 	publish(pubPct, mv, ma, external, external, charging, done, true, curOk,
+-	    3080u, fullMah, pubCur, true, tempCentiC, false, !tempOk);
++	    3080u, fullMah, pubCur, true, tempCentiC, false, !tempOk, vbus);
+ 
+ 	static unsigned logs;
+ 	if (logs++ % 30u == 0u) {
+@@ -438,7 +464,7 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(10000);
++		sender->setTimeoutMS(3000);
+ 	}
+ }
+ 
+@@ -472,7 +498,7 @@ SweetBattery::start(IOService *provider)
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(10000);
++			fTimer->setTimeoutMS(3000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 928ecc9..89e4878 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -67,6 +67,7 @@ sweet_hold_set(SweetSurface **set, bool on)
+ 	}
+ }
+ class AppleCLCD;
++class AppleARMBacklight;
+ static AppleCLCD *sweet_cons_fb;
+ static void sweet_cons_show(void);
+ class OSDictionary;
+@@ -230,7 +231,17 @@ public:
+ 	void          publishTimingElements(uint32_t hz);
+ 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
++	bool          fDsiBroken;
++	uint32_t      fDsiFails;
++	uint32_t      fDsiMaxLevel;
++	uint32_t      fDsiLP;
++	IOWorkLoop   *fBlWL;
++	IOTimerEventSource *fBlTimer;
++	AppleARMBacklight *fBacklight;
++	static void   blTimerFired(OSObject *owner, IOTimerEventSource *sender);
++	void          queueBacklightLevel(uint32_t level, bool updateBacklight);
+ 	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
++	bool          dsiDcsShort(uint8_t cmd, uint8_t param);
+ 	bool          dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len);
+ 	void          setPanelOn(bool on);
+ 	void          setPanelLevel(uint32_t level);
+@@ -259,7 +270,13 @@ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ public:
+ 	AppleCLCD *fFB;
+-	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	uint32_t   fMaxLevel;
++	uint32_t   fMaxNits;
++	uint32_t   fTarget;
++	bool       fLinear;
++	void       publishLevel(uint32_t level);
++	void       publishCalibration(void);
++	IOReturn   setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+@@ -592,6 +609,95 @@ AppleCLCD::start(IOService *provider)
+ 			OSSafeReleaseNULL(fCons);
+ 		}
+ 	}
++#else /* SANTONI (ugg MSM8940): DSI0 0x01a94000, 8-bit DCS 0x51 (1..255) */
++	fDsi = NULL;
++	fDsiBuf = NULL;
++	fDsiBufPhys = 0;
++	fDsiBroken = false;
++	fDsiFails = 0;
++	fDsiMaxLevel = 0xffu;
++	fDsiLP = 1u;
++	fBlLock = NULL;
++	fBlWL = NULL;
++	fBlTimer = NULL;
++	fBacklight = NULL;
++	fBlCall = NULL;
++	fBlLevel = 200u;
++	fBlSent = ~0u;
++	{
++		int uggbl = 1;
++		(void)PE_parse_boot_argn("uggbl", &uggbl, sizeof(uggbl));
++		uint32_t lp = 1;
++		(void)PE_parse_boot_argn("uggbl_lp", &lp, sizeof(lp));
++		fDsiLP = lp ? 1u : 0u;
++		uint32_t initLvl = 200u;
++		if (PE_parse_boot_argn("uggbl_init", &initLvl, sizeof(initLvl))) {
++			if (initLvl < 1u) initLvl = 1u;
++			if (initLvl > 0xffu) initLvl = 0xffu;
++			fBlLevel = initLvl;
++		}
++		if (uggbl == 1) {
++			volatile uint8_t *dsi = (volatile uint8_t *)ml_io_map(0x01a94000, 0x1000);
++			if (dsi != NULL) {
++				uint32_t ver = *(volatile uint32_t *)(dsi + 0x1f4);
++				uint32_t ctrl = *(volatile uint32_t *)(dsi + 0x004);
++				uint32_t dma = *(volatile uint32_t *)(dsi + 0x03c);
++				uint32_t trig = *(volatile uint32_t *)(dsi + 0x084);
++				IOLog("UGG BL: DSI0 ver=%#x ctrl=%#x dma=%#x trig=%#x lp=%u\n",
++				    ver, ctrl, dma, trig, fDsiLP);
++				if ((ctrl & 1u) != 0) {
++					fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++					    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
++					    page_size, 0x00000000fffff000ull);
++					fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++					fBlLock = IOLockAlloc();
++					fBlWL = IOWorkLoop::workLoop();
++					fBlTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::blTimerFired);
++					if (fDsiBuf != NULL && fDsiBufPhys != 0 && fBlLock != NULL &&
++					    fBlWL != NULL && fBlTimer != NULL &&
++					    fBlWL->addEventSource(fBlTimer) == kIOReturnSuccess) {
++						fDsi = dsi;
++						setProperty("IOMFBBrightnessLevel",
++						    (unsigned long long)((((uint64_t)fBlLevel * 450ULL) / 255ULL) << 16), 32);
++						AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++						if (bl != NULL && bl->init()) {
++							int lin = 0;
++							(void)PE_parse_boot_argn("uggbl_linear", &lin, sizeof(lin));
++							bl->fFB = this;
++							bl->fMaxLevel = 0xffu;
++							bl->fMaxNits = 450u;
++							bl->fLinear = (lin != 0);
++							uint32_t target = fBlLevel;
++							if (!bl->fLinear) {
++								uint32_t sq = target * 255u, r = 0;
++								while ((r + 1u) * (r + 1u) <= sq) r++;
++								target = r < 1u ? 1u : (r > 255u ? 255u : r);
++							}
++							bl->fTarget = target;
++							bl->setProperty("backlight-control", true);
++							bl->publishLevel(target);
++							bl->publishCalibration();
++							if (bl->attach(this)) {
++								bl->registerService();
++								fBacklight = bl;
++								IOLog("UGG BL: AppleARMBacklight published (DCS 0x51 1..255 init=%u)\n", fBlLevel);
++							}
++						}
++						OSSafeReleaseNULL(bl);
++						fBlTimer->setTimeoutMS(100);
++					} else {
++						OSSafeReleaseNULL(fDsiBuf);
++						OSSafeReleaseNULL(fBlTimer);
++						OSSafeReleaseNULL(fBlWL);
++						if (fBlLock != NULL) { IOLockFree(fBlLock); fBlLock = NULL; }
++						IOLog("UGG BL: resource init failed; backlight disabled\n");
++					}
++				} else {
++					IOLog("UGG BL: DSI0 disabled (ctrl=%#x); skipping backlight\n", ctrl);
++				}
++			}
++		}
++	}
+ #endif /* !SANTONI */
+ 	/* Santoni's native 720p frame is smaller than the old 1080p bring-up. */
+ #if defined(SANTONI)
+@@ -709,6 +815,9 @@ AppleCLCD::start(IOService *provider)
+ 			}
+ 		}
+ 	}
++#endif
++#if defined(SANTONI)
++	gUggBLFB = this;
+ #endif
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u panel stride %u %u-bpp at 0x%llx, frame stride %u, "
+@@ -730,6 +839,30 @@ static int gSweetAutolockSeconds;
+ SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "HakiOS/UGG compatibility sysctls");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, autolock, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     &gSweetAutolockSeconds, 0, "Auto-lock idle timeout in seconds (0: never)");
++SYSCTL_NODE(_kern, OID_AUTO, ugg, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "UGG runtime controls");
++#if defined(SANTONI)
++static AppleCLCD *gUggBLFB;
++static int
++ugg_bl_level_sysctl SYSCTL_HANDLER_ARGS
++{
++	int val = gUggBLFB != NULL ? (int)gUggBLFB->fBlLevel : 0;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (gUggBLFB == NULL || gUggBLFB->fDsi == NULL) {
++		return ENODEV;
++	}
++	if (val < 1) val = 1;
++	if (val > 255) val = 255;
++	gUggBLFB->fDsiBroken = false;
++	gUggBLFB->fDsiFails = 0;
++	gUggBLFB->queueBacklightLevel((uint32_t)val, true);
++	return 0;
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, bl_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_bl_level_sysctl, "I", "UGG DSI0 DCS 0x51 backlight level (1..255)");
++#endif
+ 
+ static void
+ sweet_dict_set_u32(OSDictionary *dict, const char *key, uint64_t val)
+@@ -900,7 +1033,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		 * topaz: fade in cached memory and flip whole frames to the MDP.
+ 		 * Fading the uncached boot framebuffer in place crawled down the panel.
+ 		 */
+-		if (fb->fDsi != NULL) {
++		if (fb->fDsi != NULL && !fb->fDsiBroken) {
+ 			/* the panel is dark (DCS 0x51 0); keep the last frame */
+ 			IOLockUnlock(fb->fLock);
+ 			sweet_schedule_vsync(fb, sender);
+@@ -1328,10 +1461,21 @@ AppleCLCD::dsiDcsLong(const uint8_t *payload, uint32_t len)
+ 	return dsiSend(hdr, payload, len);
+ }
+ 
++bool
++AppleCLCD::dsiDcsShort(uint8_t cmd, uint8_t param)
++{
++	if (fDsi == NULL || fDsiBuf == NULL) {
++		return false;
++	}
++	/* MIPI DSI DCS short write with 1 parameter (data type 0x15, last packet) */
++	uint8_t hdr[4] = { cmd, param, 0x15, 0x80 };
++	return dsiSend(hdr, NULL, 0);
++}
++
+ bool
+ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ {
+-	if (fDsi == NULL || fDsiBuf == NULL || len > 60) {
++	if (fDsi == NULL || fDsiBuf == NULL || fDsiBroken || len > 60) {
+ 		return false;
+ 	}
+ 	uint8_t *p = (uint8_t *)fDsiBuf->getBytesNoCopy();
+@@ -1346,27 +1490,57 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ 	if ((trig & 7) != 4) {
+ 		dsi_wr(fDsi, 0x084, (trig & ~7u) | 4);  /* DMA trigger: software */
+ 	}
+-	dsi_wr(fDsi, 0x004, ctrl | 4 | 1);              /* CMD_MODE_EN | DSI_EN */
++	dsi_wr(fDsi, 0x004, ctrl | 4 | 1);              /* keep VID_MODE_EN; add CMD_MODE_EN | DSI_EN */
+ 	dsi_wr(fDsi, 0x110, dsi_rd(fDsi, 0x110) | 1);   /* clear CMD_DMA_DONE */
+ 	dsi_wr(fDsi, 0x15c, 0);                          /* no test pattern */
+ 	dsi_wr(fDsi, 0x048, (uint32_t)fDsiBufPhys);
+ 	dsi_wr(fDsi, 0x04c, size);
+ 	uint32_t dma = dsi_rd(fDsi, 0x03c);
++#if defined(SANTONI)
++	/* MSM8940 DSI 6G v1.x video-mode BLLP: embedded packet + LP/HS toggle */
++	uint32_t dma_cmd = (dma | (1u << 28));
++	if (fDsiLP) {
++		dma_cmd |= (1u << 26);
++	} else {
++		dma_cmd &= ~(1u << 26);
++	}
++	dsi_wr(fDsi, 0x03c, dma_cmd);
++#else
+ 	dsi_wr(fDsi, 0x03c, dma & ~(1u << 26));          /* high speed */
++#endif
+ 	dsi_wr(fDsi, 0x090, 1);                          /* SW trigger */
+ 	bool done = false;
++#if defined(SANTONI)
++	for (int i = 0; i < 50 && !done; i++) {
++		done = (dsi_rd(fDsi, 0x110) & 1) != 0;
++		if (!done) {
++			IODelay(100);
++		}
++	}
++#else
+ 	for (int i = 0; i < 100 && !done; i++) {
+ 		done = (dsi_rd(fDsi, 0x110) & 1) != 0;
+ 		if (!done) {
+ 			IODelay(200);
+ 		}
+ 	}
++#endif
+ 	dsi_wr(fDsi, 0x110, dsi_rd(fDsi, 0x110) | 1);
+ 	dsi_wr(fDsi, 0x03c, dma);
+ 	dsi_wr(fDsi, 0x004, ctrl);
+ 	if (trig != dsi_rd(fDsi, 0x084)) {
+ 		dsi_wr(fDsi, 0x084, trig);
+ 	}
++#if defined(SANTONI)
++	if (!done) {
++		if (++fDsiFails >= 3u) {
++			fDsiBroken = true;
++			IOLog("UGG BL: DSI0 CMD_DMA timed out 3x; disabling panel DCS writes (safe)\n");
++		}
++	} else {
++		fDsiFails = 0;
++	}
++#endif
+ 	return done;
+ }
+ 
+@@ -1374,6 +1548,9 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++	if (fDsi == NULL || fDsiBroken || fBlLock == NULL) {
++		return;
++	}
+ 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiSend(hdr, NULL, 0);
+@@ -1384,6 +1561,21 @@ AppleCLCD::setPanelOn(bool on)
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
++	if (fDsi == NULL || fDsiBroken || fBlLock == NULL) {
++		return;
++	}
++#if defined(SANTONI)
++	if (level < 1u) level = 1u;
++	if (level > 0xffu) level = 0xffu;
++	IOLockLock(fBlLock);
++	bool done = dsiDcsShort(0x51u, (uint8_t)level);
++	IOLockUnlock(fBlLock);
++	static uint32_t logs;
++	if (logs++ < 16 || !done) {
++		IOLog("UGG BL: DCS 0x51 level=%u (%#x) lp=%u: %s\n",
++		    level, level, fDsiLP, done ? "done" : "NO DONE");
++	}
++#else
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiDcsLong(cmd, sizeof(cmd));
+@@ -1392,6 +1584,44 @@ AppleCLCD::setPanelLevel(uint32_t level)
+ 	if (logs++ < 8 || !done) {
+ 		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
+ 	}
++#endif
++}
++
++void
++AppleCLCD::queueBacklightLevel(uint32_t level, bool updateBacklight)
++{
++#if defined(SANTONI)
++	if (level < 1u) level = 1u;
++	if (level > 0xffu) level = 0xffu;
++	IOLockLock(fLock);
++	fBlLevel = level;
++	IOLockUnlock(fLock);
++	setProperty("IOMFBBrightnessLevel",
++	    (unsigned long long)((((uint64_t)level * 450ULL) / 255ULL) << 16), 32);
++	if (updateBacklight && fBacklight != NULL) {
++		uint32_t target = level;
++		if (!fBacklight->fLinear) {
++			uint32_t sq = level * 255u, r = 0;
++			while ((r + 1u) * (r + 1u) <= sq) r++;
++			target = r < 1u ? 1u : (r > 255u ? 255u : r);
++		}
++		fBacklight->fTarget = target;
++		fBacklight->publishLevel(target);
++	}
++	if (fBlTimer != NULL) {
++		fBlTimer->setTimeoutUS(1);
++	} else if (fBlCall != NULL) {
++		thread_call_enter(fBlCall);
++	}
++#else
++	(void)level; (void)updateBacklight;
++#endif
++}
++
++void
++AppleCLCD::blTimerFired(OSObject *owner, __unused IOTimerEventSource *sender)
++{
++	AppleCLCD::blWork(owner, NULL);
+ }
+ 
+ /*
+@@ -1410,6 +1640,13 @@ AppleCLCD::setProperties(OSObject *properties)
+ 	}
+ 	uint64_t v = n->unsigned64BitValue();
+ 	setProperty("IOMFBBrightnessLevel", v, 32);
++#if defined(SANTONI)
++	/* 0..450 nits (16.16) -> 8-bit DCS 0x51 (1..255) */
++	uint64_t level = (v * 255ull) / (450ull << 16);
++	if (level > 255) level = 255;
++	if (level < 1) level = 1;
++	queueBacklightLevel((uint32_t)level, true);
++#else
+ 	/* 0..SWEET_FB_MAX_NITS nits -> DBV 1..0x7ff */
+ 	uint64_t level = (v * 0x7ffull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+ 	if (level > 0x7ff) {
+@@ -1421,14 +1658,10 @@ AppleCLCD::setProperties(OSObject *properties)
+ 	IOLockLock(fLock);
+ 	fBlLevel = (uint32_t)level;
+ 	IOLockUnlock(fLock);
+-	/*
+-	 * CoreBrightness runs inside backboardd and ramps the level in many small
+-	 * synchronous steps; waiting for the DSI here stalled rendering. Only note
+-	 * the level; a thread call sends the latest one.
+-	 */
+ 	if (fBlCall != NULL) {
+ 		thread_call_enter(fBlCall);
+ 	}
++#endif
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1466,18 +1699,93 @@ sweet_bl_log(const char *who, OSDictionary *d)
+ 	OSSafeReleaseNULL(it);
+ }
+ 
++void
++AppleARMBacklight::publishLevel(uint32_t level)
++{
++	OSDictionary *b = OSDictionary::withCapacity(3);
++	OSDictionary *p = OSDictionary::withCapacity(1);
++	if (b != NULL && p != NULL) {
++		/* min=0 matches CoreBrightness (with min=1 it sends -1) */
++		sweet_dict_set_u32(b, "min", 0);
++		sweet_dict_set_u32(b, "max", fMaxLevel ? fMaxLevel : 255u);
++		sweet_dict_set_u32(b, "value", level);
++		p->setObject("brightness", b);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(p);
++}
++
++void
++AppleARMBacklight::publishCalibration(void)
++{
++	OSDictionary *cal = OSDictionary::withCapacity(10);
++	if (cal == NULL) {
++		return;
++	}
++	uint32_t maxNits = fMaxNits ? fMaxNits : 450u;
++	static const char *const keys[] = {
++		"lMaxPanel", "lMidPanel", "lMinPanel",
++		"lMaxProduct", "lMidProduct", "lMinProduct",
++		"current-for-max-backlight", "current-for-mid-backlight",
++		"hardware-max-current-limit", "milliAmps2NitsScaleFactor",
++	};
++	const uint32_t vals[] = {
++		maxNits, maxNits / 4u, 2u,
++		maxNits, maxNits / 4u, 2u,
++		20u, 5u, 25u, maxNits / 20u,
++	};
++	/* 16.16 fixed-point nits (NO new-backlight-architecture, NO digital-dimming-min-nits) */
++	for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
++		sweet_dict_set_u32(cal, keys[i], (uint64_t)vals[i] << 16);
++	}
++	setProperty("backlight-calibration-parameters", cal);
++	OSSafeReleaseNULL(cal);
++}
++
+ IOReturn
+ AppleARMBacklight::setProperties(OSObject *properties)
+ {
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("backlight", d);
+-	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
+-	if (n != NULL && fFB != NULL) {
++	if (d == NULL || fFB == NULL) {
++		return kIOReturnSuccess;
++	}
++#if defined(SANTONI)
++	OSNumber *nits = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
++	OSNumber *b = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	uint32_t maxLvl = fMaxLevel ? fMaxLevel : 255u;
++	uint32_t maxNits = fMaxNits ? fMaxNits : 450u;
++	if (nits != NULL) {
++		uint64_t v = nits->unsigned64BitValue();
++		if (v < 0x10000ULL) {
++			v <<= 16;
++		}
++		uint64_t hw = (v * maxLvl) / ((uint64_t)maxNits << 16);
++		if (hw < 1ULL) hw = 1ULL;
++		if (hw > maxLvl) hw = maxLvl;
++		setProperty("brightness-nits", nits);
++		fFB->queueBacklightLevel((uint32_t)hw, true);
++	} else if (b != NULL) {
++		int32_t v = (int32_t)b->unsigned32BitValue();
++		if (v < 0) {
++			return kIOReturnSuccess;
++		}
++		uint32_t lvl = v < 1 ? 1u : ((uint32_t)v > maxLvl ? maxLvl : (uint32_t)v);
++		fTarget = lvl;
++		uint32_t hw = fLinear ? lvl : (uint32_t)(((uint64_t)lvl * lvl) / maxLvl);
++		if (hw < 1u) hw = 1u;
++		if (hw > maxLvl) hw = maxLvl;
++		publishLevel(lvl);
++		fFB->queueBacklightLevel(hw, false);
++	}
++#else
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
++	if (n != NULL) {
+ 		OSDictionary *m = OSDictionary::withCapacity(1);
+-		/* same 16.16 nits scale as IOMFBBrightnessLevel */
+ 		uint64_t v = n->unsigned64BitValue();
+ 		if (v < 0x10000) {
+-			v <<= 16;               /* plain nits */
++			v <<= 16;
+ 		}
+ 		OSNumber *nn = OSNumber::withNumber(v, 64);
+ 		m->setObject("IOMFBBrightnessLevel", nn);
+@@ -1486,6 +1794,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		m->release();
+ 		setProperty("brightness-nits", n);
+ 	}
++#endif
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -2224,7 +2533,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			uint32_t level = fFB->fBlLevel;
+ 			IOLockUnlock(fFB->fLock);
+-			if (changed && fFB->fDsi != NULL) {
++			if (changed && fFB->fDsi != NULL && !fFB->fDsiBroken) {
+ 				if (off) {
+ 					fFB->setPanelOn(false);
+ 				} else {
+diff --git a/iokit/Kernel/arm/UggUSBMux.cpp b/iokit/Kernel/arm/UggUSBMux.cpp
+new file mode 100644
+index 0000000..0f66175
+--- /dev/null
++++ b/iokit/Kernel/arm/UggUSBMux.cpp
+@@ -0,0 +1,81 @@
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/* Ported from xiongnemo/hakios-alioth for POCO F4 (munch). */
++/*
++ * usb=3: what an iPhone's kernel has for its USB mux, AppleUSBDeviceMux, as lockdownd sees it -- a service of
++ * that class, whose clients are told when a computer's usbmux is there (message 0xe3ff8201, argument 1) and when
++ * it has gone (argument 0). lockdownd matches the class (IOServiceMatching("AppleUSBDeviceMux")), asks for its
++ * general interest, and in mux_notification_handler takes the message for "a USB host is connected"
++ * (usb_host_connected: the flag without which it shows no "Trust This Computer" and refuses to pair,
++ * "USB or proxy host no longer connected"). The mux itself is /redwood/bin/usbmux and bsd/dev/hakios.usb.c;
++ * this is only its face in the registry.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOLib.h>
++#include <sys/errno.h>
++
++#define kMuxHostMessage 0xe3ff8201u     /* (lockdownd 20F66, mux_notification_handler) */
++
++class AppleUSBDeviceMux : public IOService
++{
++	OSDeclareDefaultStructors(AppleUSBDeviceMux);
++};
++
++OSDefineMetaClassAndStructors(AppleUSBDeviceMux, IOService);
++
++static AppleUSBDeviceMux *gMux;
++static bool gMuxHost;
++
++extern "C" int hakios_usbmux_publish(void);
++extern "C" void hakios_usbmux_host(bool connected);
++
++/* The service, once (when the port becomes an iPhone's). */
++extern "C" int
++hakios_usbmux_publish(void)
++{
++	IOService *provider = IOService::getPlatform();
++	AppleUSBDeviceMux *mux;
++
++	if (gMux != NULL) {
++		return 0;
++	}
++	mux = new AppleUSBDeviceMux;
++	if (provider == NULL || mux == NULL || !mux->init()) {
++		if (mux != NULL) {
++			mux->release();
++		}
++		return ENOMEM;
++	}
++	mux->setName("AppleUSBDeviceMux");
++	mux->setProperty("HakiosUSBMux", true);
++	if (!mux->attach(provider)) {
++		mux->release();
++		return EIO;
++	}
++	if (!mux->start(provider)) {
++		mux->detach(provider);
++		mux->release();
++		return EIO;
++	}
++	mux->registerService();
++	gMux = mux;
++	IOLog("usb: AppleUSBDeviceMux published, for lockdownd\n");
++	return 0;
++}
++
++/* A computer's usbmux has come (or gone): its clients told; said again for each, the same state included. */
++extern "C" void
++hakios_usbmux_host(bool connected)
++{
++	if (gMux == NULL) {
++		return;
++	}
++	if (connected != gMuxHost) {
++		IOLog("usb: AppleUSBDeviceMux: the computer's usbmux has %s\n", connected ? "come" : "gone");
++	}
++	gMuxHost = connected;
++	gMux->setProperty("HakiosHostConnected", connected);
++	gMux->messageClients(kMuxHostMessage, (void *)(uintptr_t)(connected ? 1 : 0));
++}
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 892a22d..295b166 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -21,6 +21,7 @@ iokit/Kernel/arm/SantoniGraphics.cpp                             optional iokitc
+ iokit/Kernel/arm/UggWiFiNub.cpp                                  optional iokitcpp
+ iokit/Kernel/MiniIOReport.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/UggUSBMux.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
