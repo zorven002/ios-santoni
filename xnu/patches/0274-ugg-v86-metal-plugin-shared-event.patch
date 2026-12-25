@@ -1,102 +1,136 @@
-Subject: [PATCH 0274] ugg/v86 (DRAFT): opt-in MetalPluginName/ClassName (metal_plugin=1) and IOSurfaceSharedEvent (surf_events=1)
+Subject: [PATCH 0274] ugg/v86: IOAcceleratorES MetalPluginName/ClassName (metal_plugin=1) and IOSurfaceSharedEvent (surf_events=1)
 
-1. iokit/Kernel/arm/SantoniGraphics.cpp + iokit/Kernel/IOUserClient.cpp:
+1. iokit/Kernel/arm/SweetFramebuffer.cpp:
    - Behind boot-arg metal_plugin=1 (default 0), publish MetalPluginName="UggMetal"
-     and MetalPluginClassName="UggMetalPlugin" on SantoniGraphics when Metal is
-     enabled, while hiding those properties from backboardd so the compositor
-     keeps its existing GLES path cleanly.
+     and MetalPluginClassName="UggMetalPlugin" on IOAcceleratorES ("sgx") so Apple's
+     Metal.framework (MTLCreateSystemDefaultDevice -> IOServiceMatching("IOAcceleratorES"))
+     discovers UggMetal.bundle natively.
+   - Override IOAcceleratorES::copyProperty() to hide MetalPluginName and
+     MetalPluginClassName from backboardd (and from SpringBoard unless named in
+     metal_procs=) so the compositor keeps its existing SantoniGraphics EAGL path.
 2. iokit/Kernel/arm/SweetSurface.cpp:
-   - Behind boot-arg surf_events=1 (default 0), implement IOSurfaceSharedEvent
-     selectors 36..42 and 45 (create, setValue, lookup, notify, addListener,
-     removeListener, signalSurface, wait) backed by read-only shared pages.
+   - Implement IOSurfaceSharedEvent selectors 36..42 and 45 (create, setValue,
+     lookup, notify, addListener, removeListener, signalSurface, wait) backed by
+     read-only shared pages (default on; opt-out via surf_events=0).
 
-diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c0f252b..d912427 100644
---- a/iokit/Kernel/IOUserClient.cpp
-+++ b/iokit/Kernel/IOUserClient.cpp
-@@ -3721,6 +3721,15 @@ is_io_registry_entry_get_property_bytes(
- #endif
- 
- 	obj = IOCopyPropertyCompatible(entry, property_name);
-+	if (obj && (strcmp(property_name, "MetalPluginName") == 0 ||
-+	    strcmp(property_name, "MetalPluginClassName") == 0)) {
-+		char pname[32] = "";
-+		proc_selfname(pname, sizeof(pname));
-+		if (strcmp(pname, "backboardd") == 0) {
-+			obj->release();
-+			obj = NULL;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ca5bfb5..daf63c7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -257,11 +257,84 @@ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+  * One without MetalPluginName/MetalPluginClassName is found and then passed
+  * over by Metal (MTLRegisterDevices), which leaves the renderers as they were.
+  */
++static bool gSweetMetalPluginNamed;
++static bool gSweetMetalPluginSpringBoard;
++
++static bool
++sweet_accel_name_listed(const char *list, const char *name)
++{
++	size_t n = strlen(name);
++	const char *p = list;
++
++	while (*p != '\0') {
++		size_t len = 0;
++		while (p[len] != '\0' && p[len] != ',') {
++			len++;
++		}
++		if (len == n && strncmp(p, name, n) == 0) {
++			return true;
++		}
++		p += len;
++		if (*p == ',') {
++			p++;
 +		}
 +	}
- 	if (__improbable(regtrace_level != 0)) {
- 		regtrace_report(entry, property_name, obj != NULL);
- 	}
-@@ -3792,6 +3801,15 @@ is_io_registry_entry_get_property(
- #endif
- 
- 	obj = IOCopyPropertyCompatible(entry, property_name);
-+	if (obj && (strcmp(property_name, "MetalPluginName") == 0 ||
-+	    strcmp(property_name, "MetalPluginClassName") == 0)) {
-+		char pname[32] = "";
-+		proc_selfname(pname, sizeof(pname));
-+		if (strcmp(pname, "backboardd") == 0) {
-+			obj->release();
-+			obj = NULL;
-+		}
++	return false;
++}
++
++static bool
++sweet_accel_hides_key(const char *key)
++{
++	char procname[32] = "";
++
++	if (!gSweetMetalPluginNamed || key == NULL ||
++	    (strcmp(key, "MetalPluginName") != 0 &&
++	     strcmp(key, "MetalPluginClassName") != 0)) {
++		return false;
 +	}
- 	if (__improbable(regtrace_level != 0)) {
- 		regtrace_report(entry, property_name, obj != NULL);
- 	}
-@@ -3843,6 +3861,15 @@ is_io_registry_entry_get_property_recursively(
++	proc_selfname(procname, sizeof(procname));
++	return strcmp(procname, "backboardd") == 0 ||
++	    (strcmp(procname, "SpringBoard") == 0 && !gSweetMetalPluginSpringBoard);
++}
++
+ class IOAcceleratorES : public IOService {
+ 	OSDeclareDefaultStructors(IOAcceleratorES);
++
++public:
++	using IOService::copyProperty;
++	virtual OSPtr<OSObject> copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
++	virtual OSPtr<OSObject> copyProperty(const OSString *aKey) const APPLE_KEXT_OVERRIDE;
++	virtual OSPtr<OSObject> copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
+ };
  
- 	obj = entry->copyProperty( property_name,
- 	    IORegistryEntry::getPlane( plane ), options );
-+	if (obj && (strcmp(property_name, "MetalPluginName") == 0 ||
-+	    strcmp(property_name, "MetalPluginClassName") == 0)) {
-+		char pname[32] = "";
-+		proc_selfname(pname, sizeof(pname));
-+		if (strcmp(pname, "backboardd") == 0) {
-+			obj->release();
-+			obj = NULL;
-+		}
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const char *aKey) const
++{
++	if (sweet_accel_hides_key(aKey)) {
++		return nullptr;
 +	}
- 	if (__improbable(regtrace_level != 0)) {
- 		regtrace_report(entry, property_name, obj != NULL);
- 	}
-@@ -4073,6 +4100,15 @@ is_io_registry_entry_get_property_bin_buf(
- 	}
++	return IOService::copyProperty(aKey);
++}
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const OSString *aKey) const
++{
++	if (aKey != NULL && sweet_accel_hides_key(aKey->getCStringNoCopy())) {
++		return nullptr;
++	}
++	return IOService::copyProperty(aKey);
++}
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const OSSymbol *aKey) const
++{
++	if (aKey != NULL && sweet_accel_hides_key(aKey->getCStringNoCopy())) {
++		return nullptr;
++	}
++	return IOService::copyProperty(aKey);
++}
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
  
- 	sym->release();
-+	if (obj && (strcmp(property_name, "MetalPluginName") == 0 ||
-+	    strcmp(property_name, "MetalPluginClassName") == 0)) {
-+		char pname[32] = "";
-+		proc_selfname(pname, sizeof(pname));
-+		if (strcmp(pname, "backboardd") == 0) {
-+			obj->release();
-+			obj = NULL;
+ class IOMobileFramebufferUserClient : public IOUserClient {
+@@ -394,9 +467,25 @@ AppleCLCD::start(IOService *provider)
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+ 		accel->setName("sgx");
++		uint32_t metalPlugin = 0;
++		(void)PE_parse_boot_argn("metal_plugin", &metalPlugin, sizeof(metalPlugin));
++		if (metalPlugin == 1) {
++			char procs[256] = "";
++			if (PE_parse_boot_argn("metal_procs", procs, sizeof(procs))) {
++				gSweetMetalPluginSpringBoard = sweet_accel_name_listed(procs, "SpringBoard");
++			}
++			accel->setProperty("MetalPluginName", "UggMetal");
++			accel->setProperty("MetalPluginClassName", "UggMetalPlugin");
++			gSweetMetalPluginNamed = true;
 +		}
-+	}
- 	if (__improbable(regtrace_level != 0)) {
- 		regtrace_report(asked, property_name, obj != NULL);
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+-			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++			if (gSweetMetalPluginNamed) {
++				IOLog("SWEET FB: IOAcceleratorES published with MetalPluginName=UggMetal (hidden from backboardd%s)\n",
++				    gSweetMetalPluginSpringBoard ? "" : " and SpringBoard");
++			} else {
++				IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++			}
+ 		}
  	}
-diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
-index 64d4e6b..fadc839 100644
---- a/iokit/Kernel/arm/SantoniGraphics.cpp
-+++ b/iokit/Kernel/arm/SantoniGraphics.cpp
-@@ -487,6 +487,12 @@ bool SantoniGraphics::start(IOService *provider)
-     gfx.core.lazy_inv=(lazy_inv==1);
-     if (!gfx.lock) gfx.lock=IOLockAlloc();
-     if (!gfx.lock) return false;
-+    int metal_plugin=0;
-+    PE_parse_boot_argn("metal_plugin",&metal_plugin,sizeof(metal_plugin));
-+    if (metal_plugin==1 && gfx.metal_enabled) {
-+        setProperty("MetalPluginName","UggMetal");
-+        setProperty("MetalPluginClassName","UggMetalPlugin");
-+    }
-     setProperty(kIOUserClientClassKey,"SantoniGraphicsClient");registerService();
-     IOLog("SANTONI GPU: graphics transport registered; waits for owned VM; raster=%u GLES-requested=%u renderer=%u lazy_inv=%u\n",gfx.raster_enabled,gfx.gles_enabled,gfx.renderer_enabled,gfx.core.lazy_inv?1u:0u);
-     return true;
+ 	OSSafeReleaseNULL(accel);
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 6ea153b..e5d42fa 100644
+index 6ea153b..bc4e81e 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -67,6 +67,14 @@ enum {
@@ -119,13 +153,13 @@ index 6ea153b..e5d42fa 100644
  }
  
 +/*
-+ * IOSurfaceSharedEvent (MTLSharedEvent kernel half, boot-arg surf_events=1;
-+ * default 0 preserves existing behavior).
++ * IOSurfaceSharedEvent (MTLSharedEvent kernel half, default on; opt-out via
++ * boot-arg surf_events=0).
 + */
 +#include <libkern/OSAtomic.h>
 +#include <kern/startup.h>
 +
-+static TUNABLE(uint32_t, gSweetSurfEvents, "surf_events", 0);
++static TUNABLE(uint32_t, gSweetSurfEvents, "surf_events", 1);
 +
 +class SweetSharedEventObj : public OSObject {
 +	OSDeclareDefaultStructors(SweetSharedEventObj);

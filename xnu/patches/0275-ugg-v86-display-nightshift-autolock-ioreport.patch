@@ -1,15 +1,21 @@
-Subject: [PATCH 0275] ugg/v86 (DRAFT): display 60Hz TimingElements, 3x3 color matrix (fb_night=65), kern.hakios.autolock, and MiniIOReport (ioreport=1)
+Subject: [PATCH 0275] ugg/v86: 60Hz TimingElements/IOMFBDisplayRefresh, Night Shift matrix (fb_night=65), kern.hakios.autolock, and MiniIOReport (ioreport=1)
 
 1. iokit/Kernel/arm/SweetFramebuffer.cpp:
-   - Publish exact 60 Hz TimingElements / ColorElements (opt-out fb_timings=0).
-   - Accept 3x3 color matrix selectors (51/54/55/57/69) with fb_night=65 tunable.
-   - Expose kern.hakios.autolock sysctl for SpringBoard idle-timer hook.
+   - Publish exact 60 Hz TimingElements / ColorElements / IOMFBDisplayRefresh
+     unconditionally on SANTONI/ugg (opt-out fb_timings=0) with zero OSNumber
+     leaks and matching GetBlock(0x40) / GetCurrentAbsoluteTime(77) selectors.
+   - Implement Night Shift / color filter matrix selectors (51/54/55/57/69)
+     matching Apple/munch ABI (stage 9 check, locked state, preserve structure
+     output from trailing bzero) plus fb_night=65 tunable.
+   - Expose kern.hakios.autolock RW sysctl (CTLFLAG_ANYBODY) for SpringBoard's
+     idle-timer hook.
 2. iokit/Kernel/MiniIOReport.cpp + iokit/conf/files.arm64 + iokit/bsddev/IOKitBSDInit.cpp:
-   - Port munch's opt-in IOReportHub stand-in (boot-arg ioreport=1, default 0).
+   - Port munch's IOReportHub stand-in (default on; opt-out via ioreport=0)
+     with extern "C" MiniIOReportStart linkage.
 
 diff --git a/iokit/Kernel/MiniIOReport.cpp b/iokit/Kernel/MiniIOReport.cpp
 new file mode 100644
-index 0000000..fff02de
+index 0000000..705c190
 --- /dev/null
 +++ b/iokit/Kernel/MiniIOReport.cpp
 @@ -0,0 +1,600 @@
@@ -69,7 +75,7 @@ index 0000000..fff02de
 +#define hakios_tl(fmt, ...) IOLog(fmt, ##__VA_ARGS__)
 +
 +/* (GenericARMPE.cpp's start() calls it; MiniDrivers.h is an upstream template here, so the prototype is our own) */
-+void MiniIOReportStart(void);
++extern "C" void MiniIOReportStart(void);
 +
 +enum {
 +	kMiniReportOpen = 0,
@@ -587,10 +593,10 @@ index 0000000..fff02de
 +
 +/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 +
-+void
++extern "C" void
 +MiniIOReportStart(void)
 +{
-+	uint32_t on = 0;
++	uint32_t on = 1;
 +
 +	PE_parse_boot_argn("ioreport", &on, sizeof(on));
 +	if (!on) {
@@ -609,15 +615,15 @@ index 0000000..fff02de
 +		hub->detach(resources);
 +		hakios_tl("MiniIOReport: the service did not start\n");
 +	} else {
-+		hakios_tl("MiniIOReport: IOReportHub published under IOResources (ioreport=1)\n");
++		hakios_tl("MiniIOReport: IOReportHub published under IOResources (ioreport=%u)\n", on);
 +	}
 +	hub->release();
 +}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index ca5bfb5..4719d7b 100644
+index daf63c7..928ecc9 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -100,6 +100,11 @@ enum {
+@@ -100,7 +100,14 @@ enum {
  	kSweetFBRequestPowerChange      = 12,
  	kSweetFBIsMainDisplay           = 18,
  	kSweetFBGetDotPitch             = 28,
@@ -627,9 +633,12 @@ index ca5bfb5..4719d7b 100644
 +	kSweetFBGetColorRemapMode       = 57,
 +	kSweetFBSwapSetColorMatrix      = 69,
  	kSweetFBNotifications           = 72,
++	kSweetFBGetCurrentAbsoluteTime  = 77,
++	kSweetFBGetBlock                = 79,
  };
  
-@@ -214,6 +219,13 @@ public:
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+@@ -214,6 +221,13 @@ public:
  	IOLock       *fBlLock;
  	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff, kept while the display is off */
  	uint32_t      fBlSent;        /* last level sent to the panel */
@@ -639,80 +648,119 @@ index ca5bfb5..4719d7b 100644
 +	int64_t       fNightShift[9];
 +	int64_t       fColorFilter[9];
 +	int64_t       fColorFilterPost[3];
-+	void          publishTimingElements(void);
++	void          publishTimingElements(uint32_t hz);
  	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
  	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
  	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
-@@ -416,6 +428,9 @@ AppleCLCD::start(IOService *provider)
- 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
- 	fBlLock = IOLockAlloc();
- 	fBlLevel = 0x133;                       /* panel init level (stock DT) */
+@@ -595,6 +609,9 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
 +	fRemapMode = 0;
 +	fNightShiftSet = fColorFilterSet = false;
-+	publishTimingElements();
- 	fBlSent = ~0u;
- 	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
- 	if (fDsi != NULL) {
-@@ -612,6 +627,70 @@ AppleCLCD::start(IOService *provider)
++	publishTimingElements(hz ? hz : 60u);
+ #if defined(SANTONI)
+ 	{
+ 		int mdp_probe = 1;
+@@ -701,6 +718,109 @@ AppleCLCD::start(IOService *provider)
  	return true;
  }
  
 +/*
-+ * Publish exact 60 Hz TimingElements / ColorElements (opt-in fb_timings=0 to skip)
-+ * plus fb_night (0..100, default 65) and kern.hakios.autolock sysctl for SpringBoard.
++ * Publish exact 60 Hz TimingElements / ColorElements / IOMFBDisplayRefresh
++ * (default on; opt-out via fb_timings=0), plus fb_night (0..100, default 65)
++ * and kern.hakios.autolock sysctl for SpringBoard idle-timer hook.
 + */
 +#include <sys/sysctl.h>
++#include <kern/startup.h>
 +static TUNABLE(uint32_t, gSweetFBNight, "fb_night", 65);
 +static int gSweetAutolockSeconds;
 +SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "HakiOS/UGG compatibility sysctls");
 +SYSCTL_INT(_kern_hakios, OID_AUTO, autolock, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    &gSweetAutolockSeconds, 0, "Auto-lock idle timeout in seconds (0: never)");
 +
++static void
++sweet_dict_set_u32(OSDictionary *dict, const char *key, uint64_t val)
++{
++	OSNumber *n = OSNumber::withNumber(val, 32);
++	if (n != NULL) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
 +void
-+AppleCLCD::publishTimingElements(void)
++AppleCLCD::publishTimingElements(uint32_t hz)
 +{
 +	int timings_on = 1;
 +	(void)PE_parse_boot_argn("fb_timings", &timings_on, sizeof(timings_on));
 +	if (!timings_on) {
 +		return;
 +	}
++	if (hz == 0 || hz > 240) {
++		hz = 60;
++	}
++	const uint32_t rate = hz << 16;
 +	OSArray *colors = OSArray::withCapacity(1);
-+	OSDictionary *color = OSDictionary::withCapacity(4);
++	OSDictionary *color = OSDictionary::withCapacity(8);
 +	OSArray *timings = OSArray::withCapacity(1);
 +	OSDictionary *timing = OSDictionary::withCapacity(8);
 +	OSDictionary *horiz = OSDictionary::withCapacity(4);
 +	OSDictionary *vert = OSDictionary::withCapacity(4);
-+	if (colors == NULL || color == NULL || timings == NULL || timing == NULL || horiz == NULL || vert == NULL) {
-+		OSSafeReleaseNULL(colors);
-+		OSSafeReleaseNULL(color);
-+		OSSafeReleaseNULL(timings);
-+		OSSafeReleaseNULL(timing);
-+		OSSafeReleaseNULL(horiz);
++	OSDictionary *refresh = OSDictionary::withCapacity(4);
++	if (colors == NULL || color == NULL || timings == NULL || timing == NULL ||
++	    horiz == NULL || vert == NULL || refresh == NULL) {
++		OSSafeReleaseNULL(refresh);
 +		OSSafeReleaseNULL(vert);
++		OSSafeReleaseNULL(horiz);
++		OSSafeReleaseNULL(timing);
++		OSSafeReleaseNULL(timings);
++		OSSafeReleaseNULL(color);
++		OSSafeReleaseNULL(colors);
 +		return;
 +	}
-+	color->setObject("ID", OSNumber::withNumber(1ULL, 32));
-+	color->setObject("PixelEncoding", OSNumber::withNumber(0ULL, 32));
-+	color->setObject("Depth", OSNumber::withNumber(8ULL, 32));
-+	color->setObject("Colorimetry", OSNumber::withNumber(0ULL, 32));
++	sweet_dict_set_u32(color, "ID", 1);
++	sweet_dict_set_u32(color, "PixelEncoding", 0);
++	sweet_dict_set_u32(color, "Depth", 8);
++	sweet_dict_set_u32(color, "Colorimetry", 1);
++	sweet_dict_set_u32(color, "EOTF", 1);
++	sweet_dict_set_u32(color, "DynamicRange", 0);
++	sweet_dict_set_u32(color, "Score", 1);
++	color->setObject("IsVirtual", kOSBooleanFalse);
 +	colors->setObject(color);
 +
-+	horiz->setObject("Active", OSNumber::withNumber((uint64_t)fLogicalW, 32));
-+	horiz->setObject("Total", OSNumber::withNumber((uint64_t)(fLogicalW + 160), 32));
-+	vert->setObject("Active", OSNumber::withNumber((uint64_t)fLogicalH, 32));
-+	vert->setObject("Total", OSNumber::withNumber((uint64_t)(fLogicalH + 32), 32));
-+	vert->setObject("SyncRate", OSNumber::withNumber(60ULL << 16, 32));
++	sweet_dict_set_u32(horiz, "Active", fLogicalW);
++	sweet_dict_set_u32(horiz, "Total", fLogicalW);
++	sweet_dict_set_u32(horiz, "SyncRate", rate);
++	sweet_dict_set_u32(horiz, "PreciseSyncRate", rate);
++	sweet_dict_set_u32(vert, "Active", fLogicalH);
++	sweet_dict_set_u32(vert, "Total", fLogicalH);
++	sweet_dict_set_u32(vert, "SyncRate", rate);
++	sweet_dict_set_u32(vert, "PreciseSyncRate", rate);
 +
-+	timing->setObject("ID", OSNumber::withNumber(1ULL, 32));
++	sweet_dict_set_u32(timing, "ID", 1);
++	sweet_dict_set_u32(timing, "Score", 1);
++	timing->setObject("IsVirtual", kOSBooleanFalse);
++	timing->setObject("IsOverscanned", kOSBooleanFalse);
 +	timing->setObject("HorizontalAttributes", horiz);
 +	timing->setObject("VerticalAttributes", vert);
 +	timing->setObject("ColorModes", colors);
 +	timings->setObject(timing);
 +
++	uint64_t interval = (1ULL << 32) / hz;
++	uint64_t ticks = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &ticks);
++	sweet_dict_set_u32(refresh, "displayMinRefreshInterval", interval);
++	sweet_dict_set_u32(refresh, "displayMaxRefreshInterval", interval);
++	sweet_dict_set_u32(refresh, "displayRefreshStep", interval);
++	sweet_dict_set_u32(refresh, "displayRefreshStepMachTime", ticks);
++
 +	setProperty("TimingElements", timings);
 +	setProperty("ColorElements", colors);
-+	setProperty("IOMFBRefreshRate", (uint64_t)(60ULL << 16), 32);
++	setProperty("IOMFBDisplayRefresh", refresh);
++	setProperty("IOMFBRefreshRate", (uint64_t)rate, 32);
 +	setProperty("UggFBNight", (uint64_t)gSweetFBNight, 32);
++	OSSafeReleaseNULL(refresh);
 +	OSSafeReleaseNULL(vert);
 +	OSSafeReleaseNULL(horiz);
 +	OSSafeReleaseNULL(timing);
@@ -724,51 +772,115 @@ index ca5bfb5..4719d7b 100644
  static void
  sweet_schedule_vsync(AppleCLCD *fb, IOTimerEventSource *sender)
  {
-@@ -1904,6 +1983,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1953,6 +2073,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
++	bool structOutSet = false;
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
+@@ -1993,6 +2114,82 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
 +	case kSweetFBSetColorRemapMode:
 +		if (args->scalarInputCount >= 1) {
++			IOLockLock(fFB->fLock);
 +			fFB->fRemapMode = (uint32_t)args->scalarInput[0];
++			IOLockUnlock(fFB->fLock);
++		} else {
++			ret = kIOReturnBadArgument;
 +		}
 +		break;
 +	case kSweetFBGetColorRemapMode:
++		IOLockLock(fFB->fLock);
 +		out[0] = fFB->fRemapMode;
++		IOLockUnlock(fFB->fLock);
 +		outCount = 1;
 +		break;
 +	case kSweetFBSetMatrix:
-+		if (args->structureInput != NULL && args->structureInputSize >= sizeof(fFB->fNightShift)) {
++		if (args->scalarInputCount < 1 || args->structureInput == NULL ||
++		    args->structureInputSize < sizeof(fFB->fNightShift)) {
++			ret = kIOReturnBadArgument;
++		} else if (args->scalarInput[0] == 9) {
++			IOLockLock(fFB->fLock);
 +			memcpy(fFB->fNightShift, args->structureInput, sizeof(fFB->fNightShift));
-+			fFB->fNightShiftSet = true;
++			bool any = false;
++			for (int i = 0; i < 9; i++) {
++				any = any || fFB->fNightShift[i] != 0;
++			}
++			fFB->fNightShiftSet = any;
++			IOLockUnlock(fFB->fLock);
 +		}
 +		break;
 +	case kSweetFBGetMatrix:
-+		if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(fFB->fNightShift)) {
-+			memcpy(args->structureOutput, fFB->fNightShift, sizeof(fFB->fNightShift));
-+			args->structureOutputSize = sizeof(fFB->fNightShift);
++		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
++			bzero(args->structureOutput, args->structureOutputSize);
++			if (args->scalarInputCount >= 1 && args->scalarInput[0] == 9 &&
++			    args->structureOutputSize >= sizeof(fFB->fNightShift)) {
++				IOLockLock(fFB->fLock);
++				memcpy(args->structureOutput, fFB->fNightShift, sizeof(fFB->fNightShift));
++				IOLockUnlock(fFB->fLock);
++			}
++			structOutSet = true;
 +		}
 +		break;
 +	case kSweetFBSwapSetColorMatrix:
-+		if (args->structureInput != NULL && args->structureInputSize >= 0x80) {
++		if (args->structureInput == NULL ||
++		    args->structureInputSize < 0x68 + sizeof(fFB->fColorFilterPost)) {
++			ret = kIOReturnBadArgument;
++		} else {
 +			const uint8_t *b = (const uint8_t *)args->structureInput;
-+			fFB->fColorFilterSet = (b[0] == 0);
++			IOLockLock(fFB->fLock);
 +			memcpy(fFB->fColorFilter, b + 0x20, sizeof(fFB->fColorFilter));
 +			memcpy(fFB->fColorFilterPost, b + 0x68, sizeof(fFB->fColorFilterPost));
++			bool any = false;
++			for (int i = 0; i < 9; i++) {
++				any = any || fFB->fColorFilter[i] != 0;
++			}
++			fFB->fColorFilterSet = (b[0] == 0 && any);
++			IOLockUnlock(fFB->fLock);
++		}
++		break;
++	case kSweetFBGetCurrentAbsoluteTime:
++		out[0] = mach_absolute_time();
++		outCount = 1;
++		break;
++	case kSweetFBGetBlock:
++		if (args->structureOutput == NULL) {
++			ret = kIOReturnBadArgument;
++		} else {
++			bzero(args->structureOutput, args->structureOutputSize);
++			if (args->scalarInputCount >= 1 && args->scalarInput[0] == 0x40 &&
++			    args->structureOutputSize >= 12) {
++				uint32_t ids[2] = { 1, 1 };
++				memcpy((uint8_t *)args->structureOutput + 4, ids, sizeof(ids));
++			}
++			structOutSet = true;
 +		}
 +		break;
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -2047,7 +2244,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = i < outCount ? out[i] : 0;
+ 	}
+-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++	if (!structOutSet && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 15514b0..8c41adb 100644
+index 15514b0..748cec6 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -112,6 +112,7 @@ extern "C" void ugg_usb_start(void);
  extern "C" void ugg_wcnss_start(void);
  extern "C" void ugg_wifi_ioreg_init(void);
  extern "C" void ugg_audio_start(void);
-+extern void MiniIOReportStart(void);
++extern "C" void MiniIOReportStart(void);
  #endif
  
  kern_return_t
