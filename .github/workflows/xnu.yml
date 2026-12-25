@@ -55,9 +55,9 @@ env:
 jobs:
   build:
     if: ${{ inputs.userspace_only != 'true' && inputs.userspace_only != 'mesa' && inputs.userspace_only != 'gles' && inputs.userspace_only != 'capture' }}
-    # Xcode 16.x with OTHER_IIG_FLAGS=--deployment-target 13.5 preserves XNU 8796 IORPC ABI.
-    # Use macos-15 (Apple Silicon) for reliable pickup and native Homebrew bottles.
-    runs-on: macos-15
+    # Use macos-26 (Apple Silicon) when macos-15 runners are capacity-constrained.
+    # Keeps OTHER_IIG_FLAGS=--deployment-target 13.5 for XNU 8796 IORPC ABI.
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -69,8 +69,14 @@ jobs:
             XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
           fi
           if [ -z "$XC" ] || [ ! -d "$XC" ]; then
-            echo "::error::No Xcode 16.x found in /Applications"
-            ls -d /Applications/Xcode*.app || true
+            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | head -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | head -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            echo "::error::No Xcode found in /Applications"
+            ls -la /Applications || true
             exit 1
           fi
           echo "Selected Xcode: $XC"
@@ -158,6 +164,12 @@ jobs:
           if [ ! -d "$XC" ]; then
             XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
           fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | head -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | head -n 1 || true)
+          fi
           test -n "$XC" && test -d "$XC"
           export DEVELOPER_DIR="$XC/Contents/Developer"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
@@ -181,9 +193,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-macos26-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
           restore-keys: |
-            ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+            ccache-macos26-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
         working-directory: dxb
@@ -334,7 +346,7 @@ jobs:
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -343,6 +355,12 @@ jobs:
           XC=/Applications/Xcode_16.0.app
           if [ ! -d "$XC" ]; then
             XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | head -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | head -n 1 || true)
           fi
           test -n "$XC" && test -d "$XC"
           sudo xcode-select -s "$XC"
