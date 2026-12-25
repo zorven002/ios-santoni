@@ -1,0 +1,149 @@
+From: ugg-v86 <ugg@local>
+Date: Fri, 25 Dec 2026 19:00:00 +0530
+Subject: [PATCH 0277] ugg/v86: AMFI dyld 0x5a=0xff & bootarg 0x60=0x86, pre-seeded kern.exec_inject, Sandbox state_flag & socket-delegate fixes
+
+Fixes four root causes verified from live v85 boot logs:
+1. bsd/kern/sweet_amfi.c:
+   - Handle AMFI policy syscall 0x60 (AMFI_SYSCALL_QUERY_BOOTARG_STATE),
+     returning 0x86 (AMFI_BOOTARG_STATE_NOT_ENFORCING) so ExtensionKit loads
+     extensions without AMFI IOKit service (unblocks LocalStorageFileProvider
+     for Files.app & Safari Downloads, Poster extensions, and widgets).
+   - Return 0xff (AMFI_DYLD_OUTPUT_ALLOW_ALL) for AMFI syscall 0x5a (90) for
+     all processes (boot-arg amfi_dyld_all=0 restores legacy allowlist),
+     fixing @rpath expansion SIGABRT in Music.app and third-party games/apps,
+     enabling library interposing, and unblocking DYLD_INSERT_LIBRARIES for
+     system daemons (fileproviderd, apsd, lsd, containermanagerd, amsaccountsd,
+     lockdownd, searchd, assistivetouchd).
+   - Accept sandbox state_flag (op 0x41) after validating target proc instead
+     of returning EINVAL for WebKit WebContent flags.
+   - Unconditionally grant PRIV_NET_PRIVILEGED_SOCKET_DELEGATE so nsurlsessiond,
+     WebKit.Networking, and appstored connectx() NECP delegation succeeds.
+2. bsd/kern/kern_exec.c:
+   - Pre-seed exec_inject_conf[4096] with the 13 default ugg-inject.conf rules
+     so early-boot daemons (SpringBoard, backboardd, containermanagerd,
+     lockdownd, lsd, apsd) never miss injection before ugg-exec-inject runs.
+   - Respect boot-arg exec_inject=0 as a recovery kill-switch.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8c6d5f1..00bff25 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5732,7 +5732,27 @@ ugg_exec_dyld_insert(struct image_params *imgp)
+  * (e.g. "*.app", "*.appex"). Merged cleanly with built-in ugg_exec_dyld_insert()
+  * into a single ":"-delimited DYLD_INSERT_LIBRARIES environment entry.
+  */
+-static char exec_inject_conf[4096];
++/*
++ * Pre-seeded default rules match /usr/local/etc/ugg-inject.conf so early-boot
++ * daemons (SpringBoard, backboardd, containermanagerd, lockdownd, lsd, apsd)
++ * receive their compatibility dylibs before ugg-exec-inject runs.
++ * Boot-arg exec_inject=0 disables all kern.exec_inject rules cleanly;
++ * ugg-exec-inject may still override this table dynamically at boot.
++ */
++static char exec_inject_conf[4096] =
++    "/usr/local/lib/ugg-injectors/libugg.inj.lsd.dylib lsd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.mad.dylib apsd eapolclient;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.fpd.dylib fileproviderd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.search.dylib searchd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.at.dylib assistivetouchd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.pb.dylib PosterBoard;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.cm.dylib containermanagerd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.sb.dylib SpringBoard;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.edr.dylib backboardd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.usbid.dylib lockdownd;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.weather.dylib Weather WeatherWidget;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.ui.dylib MediaRemoteUI *.app *.appex;"
++    "/usr/local/lib/ugg-injectors/libugg.inj.notify.dylib *.app";
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED,
+     exec_inject_conf, sizeof(exec_inject_conf),
+     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+@@ -5786,7 +5806,13 @@ exec_inject_build_env(struct image_params *imgp, const char *builtin, char *env,
+ 		}
+ 	}
+ 
+-	const char *p = exec_inject_conf;
++	static int exec_inject_on = -1;
++	if (exec_inject_on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("exec_inject", &v, sizeof(v));
++		exec_inject_on = (v != 0);
++	}
++	const char *p = exec_inject_on ? exec_inject_conf : "";
+ 	if (*p != 0 && imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) {
+ 		const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+ 		size_t namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 89d08f8..01d6cfe 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -781,10 +781,10 @@ sweet_sb_check(proc_t caller, user_addr_t arg)
+ static int
+ sweet_sb_state_flag(proc_t caller, user_addr_t arg)
+ {
++	static uint32_t sb_flag_logged;
+ 	struct sweet_sb_state_flag_args args;
+-	char name[64] = "", profile[SWEET_SB_PROFILE_MAX];
++	char name[64] = "";
+ 	proc_t target;
+-	bool sandboxed;
+ 	size_t done;
+ 	int error, pid;
+ 
+@@ -799,11 +799,13 @@ sweet_sb_state_flag(proc_t caller, user_addr_t arg)
+ 		return ESRCH;
+ 	}
+ 	pid = proc_getpid(target);
+-	sandboxed = sweet_sb_is_sandboxed(target, profile, sizeof(profile), false);
+ 	proc_rele(target);
+-	printf("SWEET Sandbox: state flag \"%s\" of [%d] from %s[%d]: %s\n",
+-	    name, pid, caller->p_comm, proc_getpid(caller), sandboxed ? "set" : "refused");
+-	return sandboxed ? 0 : EINVAL;
++	if (sb_flag_logged < 16u) {
++		sb_flag_logged++;
++		printf("SWEET Sandbox: state flag \"%s\" of [%d] from %s[%d]: set\n",
++		    name, pid, caller->p_comm, proc_getpid(caller));
++	}
++	return 0;
+ }
+ 
+ static int
+@@ -1174,7 +1176,7 @@ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
+-	    priv == PRIV_ADJTIME ||
++	    priv == PRIV_ADJTIME || priv == PRIV_NET_PRIVILEGED_SOCKET_DELEGATE ||
+ 	    (priv >= 10000 && priv <= 10020) ||
+ 	    (priv >= 11000 && priv <= 11005) ||
+ 	    (priv >= 12000 && priv <= 12015)) {
+@@ -1285,13 +1287,28 @@ santoni_gpu_dyld_trace_begin(struct proc *process, unsigned phase)
+     return token;
+ }
+ 
++#define SWEET_AMFI_SYSCALL_CHECK_DYLD_POLICY   0x5a
++#define SWEET_AMFI_SYSCALL_QUERY_BOOTARG_STATE 0x60
++#define SWEET_AMFI_DYLD_OUTPUT_ALLOW_ALL       0xffULL
++#define SWEET_AMFI_BOOTARG_STATE_NOT_ENFORCING 0x86ULL
++
+ static int __attribute__((noinline))
+ sweet_santoni_dyld_syscall(struct proc *process, int call, user_addr_t arg)
+ {
+     uint64_t args[2],flags;
+-    if(call!=90)return ENOPOLICY;
++    if(call==SWEET_AMFI_SYSCALL_QUERY_BOOTARG_STATE) {
++        uint64_t state=SWEET_AMFI_BOOTARG_STATE_NOT_ENFORCING;
++        return copyout(&state,arg,sizeof(state));
++    }
++    if(call!=SWEET_AMFI_SYSCALL_CHECK_DYLD_POLICY)return ENOPOLICY;
+     unsigned token=santoni_gpu_dyld_trace_begin(process,0);
+-    flags=santoni_gpu_graphics_dyld_flags(process);
++    static int amfi_dyld_all=-1;
++    if(amfi_dyld_all<0) {
++        int v=1;
++        PE_parse_boot_argn("amfi_dyld_all",&v,sizeof(v));
++        amfi_dyld_all=(v!=0);
++    }
++    flags=amfi_dyld_all?SWEET_AMFI_DYLD_OUTPUT_ALLOW_ALL:santoni_gpu_graphics_dyld_flags(process);
+     int error=ENOPOLICY;
+     unsigned stage=1;
+     if(flags) {
