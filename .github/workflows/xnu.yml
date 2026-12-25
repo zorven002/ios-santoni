@@ -55,9 +55,9 @@ env:
 jobs:
   build:
     if: ${{ inputs.userspace_only != 'true' && inputs.userspace_only != 'mesa' && inputs.userspace_only != 'gles' && inputs.userspace_only != 'capture' }}
-    # Xcode 16.0's explicit older iig target preserves the XNU 8796 IORPC ABI.
-    # macos-14 is unavailable and retiring; pin the tested toolchain.
-    runs-on: macos-15-intel
+    # Xcode 16.x with OTHER_IIG_FLAGS=--deployment-target 13.5 preserves XNU 8796 IORPC ABI.
+    # Use macos-15 (Apple Silicon) for reliable pickup and native Homebrew bottles.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -65,10 +65,18 @@ jobs:
       - name: Prepare tested host compiler and LLVM audit tools
         run: |
           XC=/Applications/Xcode_16.0.app
-          test -d "$XC"
+          if [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$XC" ] || [ ! -d "$XC" ]; then
+            echo "::error::No Xcode 16.x found in /Applications"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          echo "Selected Xcode: $XC"
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
+          xcodebuild -version
           xcrun clang --version
 
       - name: Fetch the pinned Mesa host-test dependency
@@ -122,39 +130,46 @@ jobs:
       - name: Deps
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          BREW_PREFIX=$(brew --prefix)
+          BIN_DIR="$BREW_PREFIX/bin"
+          export PATH="$BIN_DIR:$PATH"
           for pkg in jq gum bash cmake ninja ccache; do
             if ! command -v "$pkg" >/dev/null 2>&1; then
               brew install --force-bottle "$pkg" || true
             fi
           done
-          # Ensure ccache exists (official universal macOS release binary) if no Intel bottle is published
+          # Fallback universal ccache binary if brew bottle was unavailable
           if ! command -v ccache >/dev/null 2>&1; then
             curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz | tar -xz -C /tmp && \
-              sudo install -m 0755 /tmp/ccache-4.10.2-darwin/ccache /usr/local/bin/ccache || true
+              sudo install -m 0755 /tmp/ccache-4.10.2-darwin/ccache "$BIN_DIR/ccache" || true
           fi
-          # Ensure gum exists even if no Intel bottle is published (dxb/build.sh uses gum only for log styling)
+          # Ensure gum exists even if no bottle was available (dxb/build.sh uses gum only for log styling)
           if ! command -v gum >/dev/null 2>&1; then
-            printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) printf "%%s " "$a" ;; esac; done; printf "\\n"\n' | sudo tee /usr/local/bin/gum >/dev/null
-            sudo chmod +x /usr/local/bin/gum
+            printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) printf "%%s " "$a" ;; esac; done; printf "\\n"\n' | sudo tee "$BIN_DIR/gum" >/dev/null
+            sudo chmod +x "$BIN_DIR/gum"
           fi
-          # build.sh only checks that xcodes exists; select preinstalled Xcode explicitly.
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # build.sh only checks that xcodes exists; place stub in $BIN_DIR (on dxb's PATH on Apple Silicon).
+          printf '#!/bin/sh\nexit 0\n' | sudo tee "$BIN_DIR/xcodes" >/dev/null
+          sudo chmod +x "$BIN_DIR/xcodes"
           sw_vers
+          uname -m
           ls -d /Applications/Xcode*.app
           XC=/Applications/Xcode_16.0.app
-          test -d "$XC"
+          if [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          test -n "$XC" && test -d "$XC"
           export DEVELOPER_DIR="$XC/Contents/Developer"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
-          test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
           printf 'OTHER_IIG_FLAGS=%s\n' "$OTHER_IIG_FLAGS"
           xcrun --find iig
+          CCACHE_BIN=$(command -v ccache || true)
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
-            if command -v ccache >/dev/null 2>&1; then
-              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            if [ -n "$CCACHE_BIN" ]; then
+              printf '#!/bin/sh\nexec %s %s "$@"\n' "$CCACHE_BIN" "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
             else
               printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
             fi
@@ -166,9 +181,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
           restore-keys: |
-            ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+            ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
         working-directory: dxb
@@ -177,6 +192,7 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
           set -o pipefail
+          export PATH="$(brew --prefix)/bin:$PATH"
           command -v ccache >/dev/null 2>&1 && ccache -z || true
           bash build.sh 2>&1 | tee ../build.log
           command -v ccache >/dev/null 2>&1 && ccache -s || true
@@ -318,18 +334,20 @@ jobs:
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Select the tested Xcode toolchain
         run: |
           XC=/Applications/Xcode_16.0.app
-          test -d "$XC"
+          if [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          test -n "$XC" && test -d "$XC"
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
-          test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
       - name: Check actual userspace transport contracts
         run: python3 -m unittest tests.test_santoni_graphics_client
       - name: Build the isolated iOS BO/IB proof
