@@ -136,6 +136,27 @@ jobs:
           # (mig, ctf tools) needs a single executable, so point at wrappers
           sed -i '' 's|export CC="$(xcrun -find clang)"|export CC="$CCACHE_WRAP/clang"|; s|export CXX="$(xcrun -find clang++)"|export CXX="$CCACHE_WRAP/clang++"|' dxb/build.sh
           grep -c 'export CC="$CCACHE_WRAP/clang"' dxb/build.sh
+          # Xcode 26 exports XROS/IPHONEOS/TVOS/WATCHOS/DRIVERKIT_DEPLOYMENT_TARGET inside
+          # xcodebuild Run Script phases, causing mig's direct `cc` call to fail with
+          # "conflicting deployment targets". Strip non-macOS targets in libsyscall scripts.
+          python3 - <<'PATCH_DXB'
+          from pathlib import Path
+          b = Path("dxb/build.sh")
+          t = b.read_text(encoding="utf-8")
+          old = '    sed -i \'\' \'s|^#include.*BSD.xcconfig.*||g\' "${WORK_DIR}/xnu/libsyscall/Libsyscall.xcconfig"'
+          add = (
+              old + '\n'
+              '    # Xcode 26 Run Script phase env sanitization for mig -> cc\n'
+              '    for s in "${WORK_DIR}/xnu/libsyscall/xcodescripts"/*.sh; do\n'
+              '        [ -f "$s" ] && sed -i \'\' \'2i\\\n'
+              'unset IPHONEOS_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET DRIVERKIT_DEPLOYMENT_TARGET BRIDGEOS_DEPLOYMENT_TARGET\n'
+              '\' "$s"\n'
+              '    done'
+          )
+          assert old in t, "libsyscall xcconfig line not found in dxb/build.sh"
+          b.write_text(t.replace(old, add, 1), encoding="utf-8")
+          PATCH_DXB
+          grep -c 'XROS_DEPLOYMENT_TARGET' dxb/build.sh
           ls dxb/patches
 
       - name: Deps
@@ -186,9 +207,9 @@ jobs:
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
             if [ -n "$CCACHE_BIN" ]; then
-              printf '#!/bin/sh\nexec %s %s "$@"\n' "$CCACHE_BIN" "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+              printf '#!/bin/sh\nunset IPHONEOS_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET DRIVERKIT_DEPLOYMENT_TARGET BRIDGEOS_DEPLOYMENT_TARGET\nexec %s %s "$@"\n' "$CCACHE_BIN" "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
             else
-              printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+              printf '#!/bin/sh\nunset IPHONEOS_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET DRIVERKIT_DEPLOYMENT_TARGET BRIDGEOS_DEPLOYMENT_TARGET\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
             fi
             chmod +x "$CCACHE_WRAP/$t"
           done
