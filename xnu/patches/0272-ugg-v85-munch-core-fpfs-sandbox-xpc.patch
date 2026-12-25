@@ -1225,7 +1225,7 @@ index 6a182c4..fc6c7d0 100644
 + *   _IOW('J', 72, uint32_t)  mark/unmark directory as sync root  (fpfs_fset_syncroot)
 + *   _IOR('J', 72, uint32_t)  query sync-root mark                (fpfs_fget_syncroot)
 + *   _IOR('J', 74, uint64_t)  nearest ancestor sync-root file id  (fpfs_fget_parent_syncroot)
-+ * Other 'J' commands return ENOTSUP (volume unsupported) rather than ENOTTY.
++ * Other 'J' commands fall through to hfs_vnop_ioctl's switch (ENOTTY / NEAR_LOW_DISK).
 + * Boot-arg hfs_fpfs=0 restores legacy ENOTTY for all 'J' commands.
 + */
 +extern int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
@@ -1308,17 +1308,19 @@ index 6a182c4..fc6c7d0 100644
 +		*(uint64_t *)data = found;
 +		return 0;
 +	}
-+	return ENOTSUP;
++	return ENOTTY;
 +}
 +
  /*
   * Control filesystem operating characteristics.
   */
-@@ -1709,6 +1803,10 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
+@@ -1709,6 +1803,12 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
  	}
  #endif /* CONFIG_PROTECT */
  
-+	if (IOCGROUP((u_long)ap->a_command) == 'J') {
++	if ((u_long)ap->a_command == HFS_APFSIOC_SYNCROOT_GET ||
++	    (u_long)ap->a_command == HFS_APFSIOC_SYNCROOT_SET ||
++	    (u_long)ap->a_command == HFS_APFSIOC_PARENT_SYNCROOT) {
 +		return hfs_apfs_fsctl(vp, (u_long)ap->a_command, ap->a_data, context);
 +	}
 +
