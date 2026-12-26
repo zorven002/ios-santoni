@@ -235,6 +235,17 @@ jobs:
           bash build.sh 2>&1 | tee ../build.log
           command -v ccache >/dev/null 2>&1 && ccache -s || true
 
+      - name: Summarize compile errors on failure
+        if: failure()
+        run: |
+          ls -lh build.log || true
+          if [ -f build.log ]; then
+            echo '=== Compile / link errors ==='
+            grep -n -E '(: error:|fatal error:|Undefined symbols|ld: |No rule to make target)' build.log | head -n 160 || true
+            echo '=== Tail of build.log ==='
+            tail -n 60 build.log || true
+          fi
+
       - name: Fail if any Santoni bring-up patch was skipped
         if: always()
         run: |
