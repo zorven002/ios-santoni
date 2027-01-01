@@ -1,0 +1,332 @@
+Subject: [PATCH 0283] ugg/v91: fix microSD CSD v2.0 C_SIZE shift, Safari/Settings/games GPU cache coherency, Hill Climb zero-instance draw, 128x4 IR3 cache, and accel rail power
+
+Forensic fixes from live v90 logs:
+  1. bsd/dev/santoni_sdhci.c:
+     - Fix CSD v2.0 (SDHC/SDXC) C_SIZE bit extraction: SDHCI R2 shifts CSD right by 8
+       bits (r[1]=CSD[71:40]), so C_SIZE=CSD[69:48] is (r[1] >> 8) & 0x3fffff. Adds
+       explicit error logs on CMD2/3/9/7/blocks.
+     - Fix Wave 3 accelerometer rail voting: check (accel==NONE || als==NONE) so L17/L10/L6
+       power the accelerometer even when STK3x1x ALS already ACKed at 0x48; add LSM6DS3 &
+       KXTJ/KX022 probes plus 1-line I2C scan diagnostic.
+  2. bsd/dev/santoni_gpu_raster.c:
+     - Admit zero-instance/zero-vertex no-op draws (p[1]==0 || p[2]==0), eliminating 64x
+       Hill Climb Racing submit rejects (err=9 reg=0xe400 op=0x0 info=0x17).
+     - Expand L1-resident IR3 shader cache tag table from 64x4 (w0-only) to 128x4 (512
+       entries, 4-word hash), eliminating set-collision misses in games.
+  3. bsd/dev/santoni_gpu_graphics.c:
+     - Always dc cvac clean imported IOSurfaces (b->imported) before GPU reads and always
+       dc ivac invalidate GPU-written RW imported IOSurfaces on wait, fixing cross-process
+       stale-cache tile glitches in Safari, Settings, Files, and games.
+
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index 6af233f..92f1c5a 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -546,7 +546,7 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+     uint32_t seq=c->submitted+1;c->submitted=seq;c->active=seq;
+     for (uint32_t i=0;i<nb;i++) {
+         struct sgpu_graphics_bo *b=&c->bo[c->submit_slots[i]];b->last_sequence=seq;
+-        if (!c->submit_skip_clean[i] || !b->cleaned_once || b->bytes<=(32u*1024u)) {
++        if (!c->submit_skip_clean[i] || !b->cleaned_once || b->imported || b->bytes<=(32u*1024u)) {
+             c->ops.clean(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+             b->cleaned_once=true;
+         }
+@@ -580,8 +580,7 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
+             for (uint32_t j=0;j<c->submit_nb;j++) {
+                 struct sgpu_graphics_bo *b=&c->bo[c->submit_slots[j]];
+                 if (b->live && b->last_sequence==sequence) {
+-                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written) &&
+-                        !(c->lazy_inv && b->imported))
++                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written))
+                         c->ops.invalidate(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+                     b->gpu_written=false;
+                 }
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 467847e..b017410 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -444,11 +444,11 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+         return sgpu_raster_fail(c,RASTER_DESCRIPTOR,0xe750,fc_tex,c->stage[1].load.texture_mask);
+     return true;
+ }
+-#define SGPU_IR3_GLOBAL_SETS 64u
++#define SGPU_IR3_GLOBAL_SETS 128u
+ #define SGPU_IR3_GLOBAL_WAYS 4u
+ #define SGPU_IR3_GLOBAL_CACHE (SGPU_IR3_GLOBAL_SETS*SGPU_IR3_GLOBAL_WAYS)
+ #define SGPU_IR3_CACHE_MAX_BYTES 4096u
+-/* Compact L1-resident tag table (5 KiB) avoids scanning 1.05 MiB of shader bodies per draw. */
++/* Compact L1-resident tag table (10 KiB) with 4-word hash prevents set collisions. */
+ struct sgpu_ir3_global_tag {
+     uint32_t extent_bytes,lru_tick;
+     uint32_t w0,wmid,wlast;
+@@ -460,9 +460,10 @@ struct sgpu_ir3_global_entry {
+ static struct sgpu_ir3_global_tag sgpu_ir3_tags[SGPU_IR3_GLOBAL_CACHE];
+ static struct sgpu_ir3_global_entry sgpu_ir3_global[SGPU_IR3_GLOBAL_CACHE];
+ static uint32_t sgpu_ir3_global_tick,sgpu_ir3_cache_hits,sgpu_ir3_cache_misses;
+-static inline uint32_t sgpu_ir3_set_base(uint32_t w0)
++static inline uint32_t sgpu_ir3_set_base(const uint32_t *w)
+ {
+-    return (((w0*2654435761u)>>26u)&(SGPU_IR3_GLOBAL_SETS-1u))*SGPU_IR3_GLOBAL_WAYS;
++    uint32_t h=w[0]*2654435761u ^ w[1]*2246822519u ^ w[2]*3266489917u ^ w[3]*668265263u;
++    return (((h^(h>>15u))>>25u)&(SGPU_IR3_GLOBAL_SETS-1u))*SGPU_IR3_GLOBAL_WAYS;
+ }
+ void SGPU_RASTER_FN sgpu_raster_ir3_cache_stats(uint32_t *hits,uint32_t *misses)
+ {
+@@ -571,7 +572,7 @@ static uint32_t SGPU_RASTER_FN sgpu_raster_check_state(void *opaque,const struct
+     }
+     if(!cached && state->words && state->available_bytes>=128u) {
+         uint32_t w0=state->words[0];
+-        uint32_t base=sgpu_ir3_set_base(w0);
++        uint32_t base=sgpu_ir3_set_base(state->words);
+         for(uint32_t wi=0;wi<SGPU_IR3_GLOBAL_WAYS;wi++) {
+             uint32_t gi=base+wi;
+             struct sgpu_ir3_global_tag *t=&sgpu_ir3_tags[gi];
+@@ -615,7 +616,7 @@ static uint32_t SGPU_RASTER_FN sgpu_raster_check_state(void *opaque,const struct
+             c->shader_cache_count++;
+         }
+         if(result.extent>=128u && result.extent<=SGPU_IR3_CACHE_MAX_BYTES && result.extent<=state->available_bytes) {
+-            uint32_t base=sgpu_ir3_set_base(state->words[0]);
++            uint32_t base=sgpu_ir3_set_base(state->words);
+             uint32_t victim=base,oldest=UINT32_MAX;
+             for(uint32_t wi=0;wi<SGPU_IR3_GLOBAL_WAYS;wi++) {
+                 uint32_t gi=base+wi;
+@@ -679,6 +680,9 @@ static bool SGPU_RASTER_FN sgpu_raster_check_draw(void *opaque,uint32_t op,const
+     bool ok_shape=(op==0x38u && ok_prim &&
+         (((n==3u || n==4u) && src_sel==2u) || (n==7u && src_sel==0u && idx_type<=2u)));
+     if(!ok_shape)return sgpu_raster_fail(c,RASTER_CONFIG,0,op,p[0]);
++    /* Zero-instance or zero-vertex draw (e.g. Hill Climb Racing glDrawArraysInstanced
++     * with instancecount=0): Adreno A5xx executes 0 primitives (0 reads, 0 writes). */
++    if(p[1]==0u || p[2]==0u) {c->draws++;return true;}
+     if(!sgpu_raster_target(c,false,0u) || !sgpu_raster_vertex(c,p,n) ||
+         !sgpu_raster_stage_ready(c,0u) || !sgpu_raster_stage_ready(c,1u) || !sgpu_raster_config_ready(c))
+         return false;
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 164d546..439a377 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -7152,21 +7152,34 @@ ugg_sd_probe_card_locked(void)
+ 	ugg_sd.sdhc = (ocr & 0x40000000u) != 0u;
+ 
+ 	/* CMD2: ALL_SEND_CID */
+-	if (ugg_sd_cmd(2u, 0u, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r) != 0)
++	int rc2 = ugg_sd_cmd(2u, 0u, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r);
++	if (rc2 != 0) {
++		printf("UGG SD: CMD2 failed rc=%d (ocr=0x%x v2=%d)\n", rc2, ocr, v2 ? 1 : 0);
+ 		return false;
++	}
+ 	/* CMD3: SEND_RELATIVE_ADDR */
+-	if (ugg_sd_cmd(3u, 0u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) != 0)
++	int rc3 = ugg_sd_cmd(3u, 0u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r);
++	if (rc3 != 0) {
++		printf("UGG SD: CMD3 failed rc=%d\n", rc3);
+ 		return false;
++	}
+ 	ugg_sd.rca = r[0] & 0xffff0000u;
+-	if (!ugg_sd.rca) return false;
++	if (!ugg_sd.rca) {
++		printf("UGG SD: CMD3 returned zero RCA (r0=0x%x)\n", r[0]);
++		return false;
++	}
+ 
+-	/* CMD9: SEND_CSD (note: SDHCI shifts R2 right by 8 bits -> bits [127:8] in r[3..0]) */
+-	if (ugg_sd_cmd(9u, ugg_sd.rca, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r) != 0)
++	/* CMD9: SEND_CSD (SDHCI shifts R2 right by 8 bits:
++	 * r[0]=CSD[39:8], r[1]=CSD[71:40], r[2]=CSD[103:72], r[3]=CSD[127:104]) */
++	int rc9 = ugg_sd_cmd(9u, ugg_sd.rca, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r);
++	if (rc9 != 0) {
++		printf("UGG SD: CMD9 failed rc=%d rca=0x%x\n", rc9, ugg_sd.rca);
+ 		return false;
++	}
+ 	uint32_t csd_struct = (r[3] >> 22) & 3u;
+ 	if (csd_struct == 1u) {
+-		/* CSD v2.0 (SDHC/SDXC): C_SIZE = bits [69:48] -> shifted by 8 = bits [61:40] */
+-		uint64_t c_size = (((uint64_t)(r[2] & 0x3fu)) << 16) | ((r[1] >> 16) & 0xffffu);
++		/* CSD v2.0 (SDHC/SDXC): C_SIZE = CSD[69:48] -> r[1][29:8]! */
++		uint64_t c_size = (uint64_t)((r[1] >> 8) & 0x3fffffu);
+ 		ugg_sd.total_blocks = (c_size + 1ull) * 1024ull;
+ 	} else {
+ 		/* CSD v1.0 (SDSC) */
+@@ -7176,11 +7189,18 @@ ugg_sd_probe_card_locked(void)
+ 		uint64_t bytes = (uint64_t)(c_size + 1u) << (c_mult + 2u + read_bl_len);
+ 		ugg_sd.total_blocks = bytes / UGG_SD_BLOCK;
+ 	}
+-	if (ugg_sd.total_blocks < 2048ull) return false;
++	if (ugg_sd.total_blocks < 2048ull) {
++		printf("UGG SD: tiny CSD total_blocks=%llu (struct=%u r=%08x %08x %08x %08x)\n",
++		    (unsigned long long)ugg_sd.total_blocks, csd_struct, r[3], r[2], r[1], r[0]);
++		return false;
++	}
+ 
+ 	/* CMD7: SELECT_CARD */
+-	if (ugg_sd_cmd(7u, ugg_sd.rca, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) != 0)
++	int rc7 = ugg_sd_cmd(7u, ugg_sd.rca, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r);
++	if (rc7 != 0) {
++		printf("UGG SD: CMD7 failed rc=%d rca=0x%x\n", rc7, ugg_sd.rca);
+ 		return false;
++	}
+ 	/* CMD16: SET_BLOCKLEN = 512 (needed for SDSC, harmless for SDHC) */
+ 	(void)ugg_sd_cmd(16u, UGG_SD_BLOCK, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r);
+ 
+@@ -8739,6 +8759,8 @@ enum ugg_accel_kind {
+ 	UGG_ACCEL_BMI160,
+ 	UGG_ACCEL_ICM206,
+ 	UGG_ACCEL_BMA253,
++	UGG_ACCEL_LSM6DS3,
++	UGG_ACCEL_KXTJ,
+ };
+ enum ugg_als_kind {
+ 	UGG_ALS_NONE = 0,
+@@ -8777,11 +8799,11 @@ SYSCTL_PROC(_kern_ugg, OID_AUTO, als_lux, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANY
+ static int ugg_accel_sysctl SYSCTL_HANDLER_ARGS
+ {
+ 	(void)oidp; (void)arg1; (void)arg2;
+-	static const char *const names[] = { "none", "bmi160", "icm206", "bma253" };
++	static const char *const names[] = { "none", "bmi160", "icm206", "bma253", "lsm6ds3", "kxtj" };
+ 	char buf[96];
+ 	int n = snprintf(buf, sizeof(buf), "%d,%d,%d,%u,%s",
+ 	    (int)ugg_sens.gx_mg, (int)ugg_sens.gy_mg, (int)ugg_sens.gz_mg,
+-	    (unsigned)ugg_sens.orient, names[(unsigned)ugg_sens.accel_kind < 4u ? ugg_sens.accel_kind : 0u]);
++	    (unsigned)ugg_sens.orient, names[(unsigned)ugg_sens.accel_kind < 6u ? ugg_sens.accel_kind : 0u]);
+ 	if (n < 0) n = 0;
+ 	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1u);
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1u);
+@@ -8896,34 +8918,54 @@ static void
+ ugg_sens_probe_once(void)
+ {
+ 	uint8_t id = 0;
+-	/* 1. Accelerometer probe */
++	/* 1. Accelerometer probe (all Xiaomi ugg/ulysse variants: BMI160/ICM2060x/LSM6DS3/BMA2x2/KXTJ2) */
+ 	if (ugg_sens.accel_kind == UGG_ACCEL_NONE) {
+-		if (ugg_si2c_read(0x68u, 0x00u, &id, 1) && id == 0xd1u) {
+-			ugg_sens.accel_kind = UGG_ACCEL_BMI160;
+-			ugg_sens.accel_addr = 0x68u;
+-			(void)ugg_si2c_write(0x68u, 0x7eu, 0x11u); /* ACC_NORMAL_MODE */
+-			delay_for_interval(10, NSEC_PER_MSEC);
+-			(void)ugg_si2c_write(0x68u, 0x40u, 0x26u); /* 25 Hz ODR, normal BWP */
+-			(void)ugg_si2c_write(0x68u, 0x41u, 0x03u); /* +/-2g */
+-			printf("UGG SENSORS: BMI160 accel detected @ 0x68 (CHIP_ID=0xd1)\n");
+-		} else if (ugg_si2c_read(0x68u, 0x75u, &id, 1) &&
+-		    (id == 0x11u || id == 0x12u || id == 0x70u || id == 0x71u || id == 0x98u || id == 0xacu || id == 0x68u)) {
+-			ugg_sens.accel_kind = UGG_ACCEL_ICM206;
+-			ugg_sens.accel_addr = 0x68u;
+-			(void)ugg_si2c_write(0x68u, 0x6bu, 0x01u); /* PWR_MGMT_1 wake */
+-			delay_for_interval(20, NSEC_PER_MSEC);
+-			(void)ugg_si2c_write(0x68u, 0x1cu, 0x00u); /* +/-2g */
+-			printf("UGG SENSORS: ICM2060x/MPU accel detected @ 0x68 (WHO_AM_I=0x%02x)\n", id);
+-		} else {
+-			for (uint8_t a = 0x18u; a <= 0x19u; a++) {
+-				if (ugg_si2c_read(a, 0x00u, &id, 1) && id == 0xfau) {
+-					ugg_sens.accel_kind = UGG_ACCEL_BMA253;
+-					ugg_sens.accel_addr = a;
+-					(void)ugg_si2c_write(a, 0x11u, 0x00u); /* normal mode */
+-					(void)ugg_si2c_write(a, 0x0fu, 0x03u); /* +/-2g */
+-					printf("UGG SENSORS: BMA253 accel detected @ 0x%02x (CHIP_ID=0xfa)\n", a);
+-					break;
+-				}
++		static const uint8_t imu_addrs[] = { 0x68u, 0x69u, 0x6au, 0x6bu };
++		for (size_t i = 0; i < sizeof(imu_addrs) && ugg_sens.accel_kind == UGG_ACCEL_NONE; i++) {
++			uint8_t a = imu_addrs[i];
++			if ((a == 0x68u || a == 0x69u) && ugg_si2c_read(a, 0x00u, &id, 1) && id == 0xd1u) {
++				ugg_sens.accel_kind = UGG_ACCEL_BMI160;
++				ugg_sens.accel_addr = a;
++				(void)ugg_si2c_write(a, 0x7eu, 0x11u); /* ACC_NORMAL_MODE */
++				delay_for_interval(10, NSEC_PER_MSEC);
++				(void)ugg_si2c_write(a, 0x40u, 0x26u); /* 25 Hz ODR */
++				(void)ugg_si2c_write(a, 0x41u, 0x03u); /* +/-2g */
++				printf("UGG SENSORS: BMI160 accel detected @ 0x%02x (CHIP_ID=0xd1)\n", a);
++			} else if ((a == 0x68u || a == 0x69u) && ugg_si2c_read(a, 0x75u, &id, 1) &&
++			    (id == 0x11u || id == 0x12u || id == 0x19u || id == 0x20u || id == 0x70u ||
++			     id == 0x71u || id == 0x98u || id == 0xacu || id == 0x68u)) {
++				ugg_sens.accel_kind = UGG_ACCEL_ICM206;
++				ugg_sens.accel_addr = a;
++				(void)ugg_si2c_write(a, 0x6bu, 0x01u); /* PWR_MGMT_1 wake */
++				delay_for_interval(20, NSEC_PER_MSEC);
++				(void)ugg_si2c_write(a, 0x1cu, 0x00u); /* +/-2g */
++				printf("UGG SENSORS: ICM2060x/MPU accel detected @ 0x%02x (WHO_AM_I=0x%02x)\n", a, id);
++			} else if (ugg_si2c_read(a, 0x0fu, &id, 1) && (id == 0x69u || id == 0x6au || id == 0x6cu)) {
++				ugg_sens.accel_kind = UGG_ACCEL_LSM6DS3;
++				ugg_sens.accel_addr = a;
++				(void)ugg_si2c_write(a, 0x10u, 0x20u); /* CTRL1_XL: 26 Hz, +/-2g */
++				(void)ugg_si2c_write(a, 0x12u, 0x44u); /* CTRL3_C: BDU + IF_INC */
++				printf("UGG SENSORS: LSM6DS3 accel detected @ 0x%02x (WHO_AM_I=0x%02x)\n", a, id);
++			}
++		}
++		for (uint8_t a = 0x18u; a <= 0x19u && ugg_sens.accel_kind == UGG_ACCEL_NONE; a++) {
++			if (ugg_si2c_read(a, 0x00u, &id, 1) && (id == 0xfau || id == 0xf8u || id == 0xf9u || id == 0xfbu)) {
++				ugg_sens.accel_kind = UGG_ACCEL_BMA253;
++				ugg_sens.accel_addr = a;
++				(void)ugg_si2c_write(a, 0x11u, 0x00u); /* normal mode */
++				(void)ugg_si2c_write(a, 0x0fu, 0x03u); /* +/-2g */
++				printf("UGG SENSORS: BMA2x2 accel detected @ 0x%02x (CHIP_ID=0x%02x)\n", a, id);
++			}
++		}
++		static const uint8_t kx_addrs[] = { 0x0eu, 0x0fu, 0x1eu, 0x1fu };
++		for (size_t i = 0; i < sizeof(kx_addrs) && ugg_sens.accel_kind == UGG_ACCEL_NONE; i++) {
++			uint8_t a = kx_addrs[i];
++			if (ugg_si2c_read(a, 0x0fu, &id, 1) && (id == 0x09u || id == 0x14u || id == 0x15u || id == 0x35u)) {
++				ugg_sens.accel_kind = UGG_ACCEL_KXTJ;
++				ugg_sens.accel_addr = a;
++				(void)ugg_si2c_write(a, 0x1bu, 0x00u);
++				(void)ugg_si2c_write(a, 0x1bu, 0xc0u); /* PC1=1, RES=1 (12-bit +/-2g) */
++				printf("UGG SENSORS: KXTJ/KX022 accel detected @ 0x%02x (WHO_AM_I=0x%02x)\n", a, id);
+ 			}
+ 		}
+ 	}
+@@ -8973,6 +9015,18 @@ ugg_sens_read_accel(int32_t *ox, int32_t *oy, int32_t *oz)
+ 		ry = ((int16_t)((uint16_t)b[2] | ((uint16_t)b[3] << 8))) >> 4;
+ 		rz = ((int16_t)((uint16_t)b[4] | ((uint16_t)b[5] << 8))) >> 4;
+ 		div = 1024;
++	} else if (ugg_sens.accel_kind == UGG_ACCEL_LSM6DS3) {
++		if (!ugg_si2c_read(ugg_sens.accel_addr, 0x28u, b, 6)) return false;
++		rx = (int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
++		ry = (int16_t)((uint16_t)b[2] | ((uint16_t)b[3] << 8));
++		rz = (int16_t)((uint16_t)b[4] | ((uint16_t)b[5] << 8));
++		div = 16384;
++	} else if (ugg_sens.accel_kind == UGG_ACCEL_KXTJ) {
++		if (!ugg_si2c_read(ugg_sens.accel_addr, 0x06u, b, 6)) return false;
++		rx = ((int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8))) >> 4;
++		ry = ((int16_t)((uint16_t)b[2] | ((uint16_t)b[3] << 8))) >> 4;
++		rz = ((int16_t)((uint16_t)b[4] | ((uint16_t)b[5] << 8))) >> 4;
++		div = 1024;
+ 	} else {
+ 		return false;
+ 	}
+@@ -9031,17 +9085,34 @@ ugg_sensors_thread(__unused void *param, __unused wait_result_t wr)
+ 	delay_for_interval(5, NSEC_PER_MSEC);
+ 
+ 	ugg_sens_probe_once();
+-	if (ugg_sens.accel_kind == UGG_ACCEL_NONE && ugg_sens.als_kind == UGG_ALS_NONE) {
++	if (ugg_sens.accel_kind == UGG_ACCEL_NONE || ugg_sens.als_kind == UGG_ALS_NONE) {
+ 		/* Safely power sensor rails from ugg-pristine.dtb (L17 2.85V, L10 2.85V, L6 1.8V; NEVER L19!). */
+ 		bool l17 = ugg_qcom_rpm_vote(0x616f646cu, 17u, 2850000u, true, 50u, "sens_L17");
+ 		bool l10 = ugg_qcom_rpm_vote(0x616f646cu, 10u, 2850000u, true, 50u, "sens_L10");
+ 		bool l6  = ugg_qcom_rpm_vote(0x616f646cu,  6u, 1800000u, true, 50u, "sens_L6");
+ 		delay_for_interval(40, NSEC_PER_MSEC);
+ 		ugg_sens_probe_once();
++		if (ugg_sens.accel_kind == UGG_ACCEL_NONE) {
++			/* Diagnostic 1-line scan of all responding 7-bit I2C addresses on GPIO14/15 */
++			char found[128];
++			size_t fpos = 0;
++			found[0] = '\0';
++			for (uint8_t addr = 0x08u; addr <= 0x77u; addr++) {
++				if (ugg_si2c_start()) {
++					bool ack = ugg_si2c_tx((uint8_t)(addr << 1));
++					ugg_si2c_stop();
++					if (ack && fpos + 6 < sizeof(found)) {
++						int w = snprintf(found + fpos, sizeof(found) - fpos, "0x%02x ", addr);
++						if (w > 0) fpos += (size_t)w;
++					}
++				} else {
++					ugg_si2c_stop();
++				}
++			}
++			printf("UGG SENSORS: accel not matched (L17=%d L10=%d L6=%d GPIO14/15 ACK: %s)\n",
++			    l17 ? 1 : 0, l10 ? 1 : 0, l6 ? 1 : 0, found[0] ? found : "none");
++		}
+ 		if (ugg_sens.accel_kind == UGG_ACCEL_NONE && ugg_sens.als_kind == UGG_ALS_NONE) {
+-			printf("UGG SENSORS: no sensor ACK on GPIO14/15 (sda=%d scl=%d L17=%d L10=%d L6=%d)\n",
+-			    tlmm_gpio_get(ugg_sens.sda, 0), tlmm_gpio_get(ugg_sens.scl, 0),
+-			    l17 ? 1 : 0, l10 ? 1 : 0, l6 ? 1 : 0);
+ 			return;
+ 		}
+ 	}
