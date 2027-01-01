@@ -1,0 +1,174 @@
+Subject: [PATCH 0284] ugg/v92: 60fps GPU coherency (256KiB stream_uploader), Hill Climb 0xe400, 320MiB anti-OOM pool, ICM-20608-G 0xaf IMU, microSD R2 CRC retry
+
+Forensic fixes from live v91 video & console logs:
+  1. bsd/dev/santoni_gpu_graphics.c:
+     - Clean non-imported BOs <= 256 KiB on every submit so Freedreno's 256 KiB
+       stream_uploader (vertices/indices/uniforms written in ir3_const.h without
+       u_upload_unmap) is always dcache-coherent with Adreno 505.
+     - Drop blanket b->imported clean and restore lazy_inv on wait, recovering
+       55-60 FPS backboardd compositor cadence (changed IOSurfaces are already
+       dirtied on seed bump by ui_backend.c).
+  2. bsd/dev/santoni_gpu_raster.c:
+     - Relax strict unbound VS input reject (0xe400); Adreno 505 reads safe
+       constant zero for unbound attributes and VFD fetches are already
+       validated in sgpu_raster_vertex. Eliminates 64x Hill Climb Racing rejects.
+  3. iokit/Kernel/arm/SantoniGraphics.cpp:
+     - Tighten default wired GPU pool from 416 MiB to 320 MiB (frees 96 MiB RAM
+       to prevent OOM random reboots under heavy app/game load; overrideable via
+       santonigpu_pool_mb=).
+  4. bsd/dev/santoni_sdhci.c:
+     - Add ICM-20608-G WHO_AM_I=0xaf (and related InvenSense IDs) at 0x68/0x69
+       plus 0x68 register dump if unmatched.
+     - Log exact SDHCI_INT_STATUS on CMD2/3/9 failures and retry CMD2/CMD9
+       without R2 CRC check on SDHCI R2 CRC quirk.
+
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index 92f1c5a..2f72a80 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -546,7 +546,7 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+     uint32_t seq=c->submitted+1;c->submitted=seq;c->active=seq;
+     for (uint32_t i=0;i<nb;i++) {
+         struct sgpu_graphics_bo *b=&c->bo[c->submit_slots[i]];b->last_sequence=seq;
+-        if (!c->submit_skip_clean[i] || !b->cleaned_once || b->imported || b->bytes<=(32u*1024u)) {
++        if (!c->submit_skip_clean[i] || !b->cleaned_once || (!b->imported && b->bytes<=(256u*1024u))) {
+             c->ops.clean(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+             b->cleaned_once=true;
+         }
+@@ -580,7 +580,8 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
+             for (uint32_t j=0;j<c->submit_nb;j++) {
+                 struct sgpu_graphics_bo *b=&c->bo[c->submit_slots[j]];
+                 if (b->live && b->last_sequence==sequence) {
+-                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written))
++                    if (b->flags==SGPU_GRAPHICS_RW && (!c->use_write_mask || b->gpu_written) &&
++                        !(c->lazy_inv && b->imported))
+                         c->ops.invalidate(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+                     b->gpu_written=false;
+                 }
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index b017410..ce7f62d 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -371,7 +371,8 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+ 
+     struct sgpu_ir3_result *vs=&c->stage[0].load,*fs=&c->stage[1].load;
+     for(unsigned i=0;i<4;i++) {
+-        if(vs->input_reads[i]&~c->vs_inputs[i])return sgpu_raster_fail(c,RASTER_CONFIG,0xe400,i,(uint32_t)vs->input_reads[i]);
++        /* Unbound VS inputs read constant zero on A505 (all VFD DMA fetches are validated in sgpu_raster_vertex). */
++        (void)c->vs_inputs[i];
+         if(vs->half_input_reads[i] || fs->half_input_reads[i])return sgpu_raster_fail(c,RASTER_CONFIG,0xe5c0,i,0);
+         if((fs->input_reads[i]&~fs_inputs[i]) || (fs->bary_inputs[i]&~fs_inputs[i]))
+             return sgpu_raster_fail(c,RASTER_CONFIG,0xe787,i,(uint32_t)fs->input_reads[i]);
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 439a377..c4563f0 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -6939,6 +6939,8 @@ ugg_sd_enable_clk(void)
+ 	return false;
+ }
+ 
++static uint32_t ugg_sd_last_err_st;
++
+ static int
+ ugg_sd_cmd(uint8_t cmd, uint32_t arg, uint8_t flags, uint16_t xfer,
+     uint16_t blkcnt, uint32_t resp[4])
+@@ -6960,6 +6962,7 @@ ugg_sd_cmd(uint8_t cmd, uint32_t arg, uint8_t flags, uint16_t xfer,
+ 	for (unsigned i = 0; i < 150000u; i++) {
+ 		uint32_t st = ugg_sd_hc_rd(SDHCI_INT_STATUS);
+ 		if (st & 0xffff0000u) {
++			ugg_sd_last_err_st = st;
+ 			ugg_sd_hc_wr(SDHCI_INT_STATUS, st);
+ 			(void)ugg_sd_reset(0x06u);
+ 			return EIO;
+@@ -7151,16 +7154,26 @@ ugg_sd_probe_card_locked(void)
+ 	}
+ 	ugg_sd.sdhc = (ocr & 0x40000000u) != 0u;
+ 
+-	/* CMD2: ALL_SEND_CID */
++	/* CMD2: ALL_SEND_CID (retry once without R2 CRC check on SDHCI R2 CRC quirk) */
++	delay_for_interval(2, NSEC_PER_MSEC);
++	ugg_sd_last_err_st = 0;
+ 	int rc2 = ugg_sd_cmd(2u, 0u, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r);
+ 	if (rc2 != 0) {
+-		printf("UGG SD: CMD2 failed rc=%d (ocr=0x%x v2=%d)\n", rc2, ocr, v2 ? 1 : 0);
+-		return false;
++		uint32_t st2 = ugg_sd_last_err_st;
++		delay_for_interval(2, NSEC_PER_MSEC);
++		ugg_sd_last_err_st = 0;
++		rc2 = ugg_sd_cmd(2u, 0u, SDHCI_CMD_RESP_LONG, 0, 0, r);
++		if (rc2 != 0) {
++			printf("UGG SD: CMD2 failed rc=%d st1=0x%x st2=0x%x (ocr=0x%x v2=%d)\n",
++			    rc2, st2, ugg_sd_last_err_st, ocr, v2 ? 1 : 0);
++			return false;
++		}
+ 	}
+ 	/* CMD3: SEND_RELATIVE_ADDR */
++	ugg_sd_last_err_st = 0;
+ 	int rc3 = ugg_sd_cmd(3u, 0u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r);
+ 	if (rc3 != 0) {
+-		printf("UGG SD: CMD3 failed rc=%d\n", rc3);
++		printf("UGG SD: CMD3 failed rc=%d st=0x%x\n", rc3, ugg_sd_last_err_st);
+ 		return false;
+ 	}
+ 	ugg_sd.rca = r[0] & 0xffff0000u;
+@@ -7171,10 +7184,17 @@ ugg_sd_probe_card_locked(void)
+ 
+ 	/* CMD9: SEND_CSD (SDHCI shifts R2 right by 8 bits:
+ 	 * r[0]=CSD[39:8], r[1]=CSD[71:40], r[2]=CSD[103:72], r[3]=CSD[127:104]) */
++	ugg_sd_last_err_st = 0;
+ 	int rc9 = ugg_sd_cmd(9u, ugg_sd.rca, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r);
+ 	if (rc9 != 0) {
+-		printf("UGG SD: CMD9 failed rc=%d rca=0x%x\n", rc9, ugg_sd.rca);
+-		return false;
++		uint32_t st9 = ugg_sd_last_err_st;
++		ugg_sd_last_err_st = 0;
++		rc9 = ugg_sd_cmd(9u, ugg_sd.rca, SDHCI_CMD_RESP_LONG, 0, 0, r);
++		if (rc9 != 0) {
++			printf("UGG SD: CMD9 failed rc=%d st1=0x%x st2=0x%x rca=0x%x\n",
++			    rc9, st9, ugg_sd_last_err_st, ugg_sd.rca);
++			return false;
++		}
+ 	}
+ 	uint32_t csd_struct = (r[3] >> 22) & 3u;
+ 	if (csd_struct == 1u) {
+@@ -8932,8 +8952,10 @@ ugg_sens_probe_once(void)
+ 				(void)ugg_si2c_write(a, 0x41u, 0x03u); /* +/-2g */
+ 				printf("UGG SENSORS: BMI160 accel detected @ 0x%02x (CHIP_ID=0xd1)\n", a);
+ 			} else if ((a == 0x68u || a == 0x69u) && ugg_si2c_read(a, 0x75u, &id, 1) &&
+-			    (id == 0x11u || id == 0x12u || id == 0x19u || id == 0x20u || id == 0x70u ||
+-			     id == 0x71u || id == 0x98u || id == 0xacu || id == 0x68u)) {
++			    (id == 0x10u || id == 0x11u || id == 0x12u || id == 0x13u || id == 0x19u ||
++			     id == 0x20u || id == 0x22u || id == 0x23u || id == 0x68u || id == 0x69u ||
++			     id == 0x70u || id == 0x71u || id == 0x72u || id == 0x73u || id == 0x74u ||
++			     id == 0x98u || id == 0x99u || id == 0xacu || id == 0xaeu || id == 0xafu)) {
+ 				ugg_sens.accel_kind = UGG_ACCEL_ICM206;
+ 				ugg_sens.accel_addr = a;
+ 				(void)ugg_si2c_write(a, 0x6bu, 0x01u); /* PWR_MGMT_1 wake */
+@@ -9109,8 +9131,12 @@ ugg_sensors_thread(__unused void *param, __unused wait_result_t wr)
+ 					ugg_si2c_stop();
+ 				}
+ 			}
+-			printf("UGG SENSORS: accel not matched (L17=%d L10=%d L6=%d GPIO14/15 ACK: %s)\n",
+-			    l17 ? 1 : 0, l10 ? 1 : 0, l6 ? 1 : 0, found[0] ? found : "none");
++			uint8_t r00 = 0xffu, r0f = 0xffu, r75 = 0xffu;
++			(void)ugg_si2c_read(0x68u, 0x00u, &r00, 1);
++			(void)ugg_si2c_read(0x68u, 0x0fu, &r0f, 1);
++			(void)ugg_si2c_read(0x68u, 0x75u, &r75, 1);
++			printf("UGG SENSORS: accel not matched (L17=%d L10=%d L6=%d 0x68=[00=%02x 0f=%02x 75=%02x] ACK: %s)\n",
++			    l17 ? 1 : 0, l10 ? 1 : 0, l6 ? 1 : 0, r00, r0f, r75, found[0] ? found : "none");
+ 		}
+ 		if (ugg_sens.accel_kind == UGG_ACCEL_NONE && ugg_sens.als_kind == UGG_ALS_NONE) {
+ 			return;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index d029bb9..40ce945 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -548,7 +548,7 @@ bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type
+         bool pools=gfx.pools_ready;
+         if (!pools) {
+             uint64_t ram_mb=max_mem>>20;
+-            int pool_mb=(ram_mb>=2560ull)?416:160;
++            int pool_mb=(ram_mb>=2560ull)?320:160;
+             (void)PE_parse_boot_argn("santonigpu_pool_mb",&pool_mb,sizeof(pool_mb));
+             if (pool_mb<64) pool_mb=64;
+             if (pool_mb>448) pool_mb=448;
