@@ -1,0 +1,89 @@
+Subject: [PATCH 0285] ugg/v93: 10MiB private snapshot pool (kills 64+ frame drops), submit snap diag, IR3 hazard diag, IMU 0x68 reg dump
+
+Forensic fixes from live v92 console log (480234_console-20270101-113103-p001.log):
+  1. bsd/dev/santoni_gpu_graphics.h:
+     - Raise SGPU_GRAPHICS_PRIVATE_PAGES from 1024u (4 MiB) to 2560u (10 MiB),
+       matching SGPU_GRAPHICS_IBS * (SGPU_GRAPHICS_IB_BYTES / SGPU_PAGE) = 160 * 16.
+       Eliminates 64+ SG_GFX_SUBMIT frame drops (ibs=112..158) and snapshot-pool
+       retire/reallocate/TLB-flush stalls during heavy app-close/blur animations.
+     - Fits safely inside the 512 MiB guest VA window (448+10 MiB + guards < 512 MiB).
+  2. iokit/Kernel/arm/SantoniGraphics.cpp:
+     - Print snaps= and reason= on SG_GFX_SUBMIT failure so drops are never silent.
+  3. bsd/dev/santoni_gpu_ir3.c:
+     - Encode pending/sfu_pending/max_branch_end in d1 on reg_err=5 to diagnose
+       the 13x backboardd pc=52 r2.y reject without weakening shader safety.
+  4. bsd/dev/santoni_sdhci.c:
+     - Emit a 1-time read-only dump of non-zero regs (0x00..0x7f) on I2C 0x68 when
+       unmatched to definitively identify the Wave 3 auto-rotate IMU chip.
+
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+index bbbb4c9..7604a19 100644
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -27,7 +27,7 @@ enum sgpu_alloc_reason {
+ #define SGPU_GRAPHICS_WIDE_BYTES (512u*1024u*1024u)
+ #define SGPU_GRAPHICS_WIDE_VA 0x08000000u
+ #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
+-#define SGPU_GRAPHICS_PRIVATE_PAGES 1024u
++#define SGPU_GRAPHICS_PRIVATE_PAGES 2560u
+ #define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (448u*1024u*1024u/SGPU_PAGE)
+ #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
+ #define SGPU_GRAPHICS_WIDE_BO_BYTES (32u*1024u*1024u)
+diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
+index db0275a..393c45b 100644
+--- a/bsd/dev/santoni_gpu_ir3.c
++++ b/bsd/dev/santoni_gpu_ir3.c
+@@ -56,8 +56,11 @@ static bool SGPU_IR3_FN sgpu_ir3_reg(struct execution *e,uint32_t bank,uint32_t
+     uint64_t *input_reads=bank?r->half_input_reads:r->input_reads;
+     for(uint32_t i=0;i<count;i++) {
+         uint32_t s=scalar+i;uint64_t bit=UINT64_C(1)<<(s%64);
+-        if((e->pending[bank][s/64]&bit) || (e->sfu_pending[bank][s/64]&bit))
+-            return sgpu_ir3_reg_fail(e,5u,(bank<<16)|s,access);
++        uint32_t ph=(e->pending[bank][s/64]&bit)?1u:0u;
++        uint32_t sh=(e->sfu_pending[bank][s/64]&bit)?2u:0u;
++        if(ph || sh)
++            return sgpu_ir3_reg_fail(e,5u,(bank<<16)|s,
++                ((uint32_t)access&0xffu)|((ph|sh)<<8)|((e->max_branch_end&0xffffu)<<16));
+         if(access==WRITE_ALU || access==WRITE_SAM || access==WRITE_SFU) {
+             if(access!=WRITE_SAM && (e->borrowed[bank][s/64]&bit))return sgpu_ir3_reg_fail(e,6u,(bank<<16)|s,access);
+             defined[s/64]|=bit;written[s/64]|=bit;
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index c4563f0..cb448dd 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -9137,6 +9137,19 @@ ugg_sensors_thread(__unused void *param, __unused wait_result_t wr)
+ 			(void)ugg_si2c_read(0x68u, 0x75u, &r75, 1);
+ 			printf("UGG SENSORS: accel not matched (L17=%d L10=%d L6=%d 0x68=[00=%02x 0f=%02x 75=%02x] ACK: %s)\n",
+ 			    l17 ? 1 : 0, l10 ? 1 : 0, l6 ? 1 : 0, r00, r0f, r75, found[0] ? found : "none");
++			{
++				char rdump[256];
++				size_t rpos = 0;
++				rdump[0] = '\0';
++				for (uint32_t reg = 0; reg <= 0x7fu; reg++) {
++					uint8_t val = 0;
++					if (ugg_si2c_read(0x68u, (uint8_t)reg, &val, 1) && val != 0u && rpos + 7 < sizeof(rdump)) {
++						int w = snprintf(rdump + rpos, sizeof(rdump) - rpos, "%02x=%02x ", reg, val);
++						if (w > 0) rpos += (size_t)w;
++					}
++				}
++				printf("UGG SENSORS: 0x68 nz: %s\n", rdump[0] ? rdump : "none");
++			}
+ 		}
+ 		if (ugg_sens.accel_kind == UGG_ACCEL_NONE && ugg_sens.als_kind == UGG_ALS_NONE) {
+ 			return;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 40ce945..10b8b73 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -758,9 +758,9 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+                 static uint32_t sub_fail_logs=0;
+                 if(sub_fail_logs<64) {
+                     sub_fail_logs++;
+-                    IOLog("SANTONI GPU: SG_GFX_SUBMIT fail #%u core_err=%u quar=%u active=%u ibs=%u handles=%u\n",
++                    IOLog("SANTONI GPU: SG_GFX_SUBMIT fail #%u core_err=%u quar=%u active=%u ibs=%u handles=%u snaps=%u reason=%u\n",
+                         sub_fail_logs,gfx.core.error,(unsigned)gfx.core.quarantined,gfx.core.active,
+-                        request.ibs,request.handles);
++                        request.ibs,request.handles,gfx.core.snapshot_count,gfx.core.alloc_reason);
+                 }
+                 result=kIOReturnNotReady;
+             }
